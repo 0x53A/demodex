@@ -228,6 +228,24 @@ impl crate::orchestrator::Orchestrator {
             self.host_workspace.as_deref().and_then(Path::to_str),
         )
         .await?;
+        // Claude models run in a separate runtime; list them from the connected
+        // account without starting it. Sessions resolve the same adapter default.
+        if let Some(claude) = self.manager.claude.get() {
+            let mut rows = json!({"data": value["models"].take()});
+            claude.add_models(&mut rows).await;
+            let source = "Demodex Claude adapter";
+            let text = crate::claude::BASE_INSTRUCTIONS;
+            for slug in rows["data"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|m| m["model"].as_str())
+                .filter(|m| m.starts_with("claude-"))
+            {
+                value["defaults"][slug] = json!({"text":text,"fingerprint":fingerprint(text),"source":source,"effective_text":text,"effective_source":source});
+            }
+            value["models"] = rows["data"].take();
+        }
         value["revision"] = json!(revision);
         value["settings"] = json!(settings);
         let default = integration_default();

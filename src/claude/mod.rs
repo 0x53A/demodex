@@ -592,8 +592,8 @@ fn credentials(t: Value, old_refresh: Option<&str>) -> Result<Credentials> {
     })
 }
 /// Claude Code identity presented to Anthropic. Some models are gated on a minimum version
-/// (opus-5-5 needs >= 2.1.280, HTTP 400 otherwise). Matches earendil-works/pi's `claudeCodeVersion`.
-const CLAUDE_CLI_VERSION: &str = "2.1.280";
+/// (fable-5-2 needs >= 2.1.321, HTTP 400 otherwise).
+const CLAUDE_CLI_VERSION: &str = "2.1.321";
 
 /// `interleaved_thinking` adds the interleaved-thinking beta; like Pi, only for requests with
 /// non-adaptive (budgeted) thinking, since adaptive models have it built in.
@@ -630,6 +630,10 @@ fn error_summary(body: &[u8]) -> String {
     let Ok(v) = serde_json::from_slice::<Value>(body) else {
         return "unparseable error body".into();
     };
+    error_summary_value(&v)
+}
+
+fn error_summary_value(v: &Value) -> String {
     clip(&match &v["error"] {
         Value::String(code) => code.clone(),
         e => format!(

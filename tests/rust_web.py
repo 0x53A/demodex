@@ -528,7 +528,7 @@ with tempfile.TemporaryDirectory(prefix="demodex-rust-web-") as temporary:
                 db.execute('UPDATE sessions SET status=? WHERE id=?',(cold_session['status'],cold_session['id']))
             codex.send('thread/status/changed',{'status':{'type':cold_session['status']}})
             print("CHECK: usage, informational cold-cache estimate and fresh-report recovery", flush=True)
-            # Large transcripts never own settings, requests, or composer scrolling.
+            # Large transcripts scroll independently of settings and the composer.
             for i in range(400):
                 codex.send('item/completed',{'item':{'id':f'long-{i}','type':'agentMessage','text':f'Long transcript message {i}\n'+'Content '*30}})
                 if i % 50 == 49:
@@ -831,6 +831,8 @@ with tempfile.TemporaryDirectory(prefix="demodex-rust-web-") as temporary:
                 }, request_id)
                 card = page.get_by_role('region', name='Approve command', exact=True)
                 expect(card).to_contain_text('Waiting for you')
+                assert card.evaluate('e => !!e.closest(".transcript")')
+                assert card.locator('.approval-command').evaluate('e => getComputedStyle(e).overflowY') == 'visible'
                 expect(card.locator('.approval-command')).to_have_text(command)
                 expect(card.locator('.approval-context')).to_contain_text('/workspace/project')
                 expect(card.locator('img')).to_have_count(0)

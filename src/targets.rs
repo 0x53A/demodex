@@ -692,7 +692,7 @@ mod tests {
         let root = tempfile::tempdir()?;
         let path = root.path().join("db");
         let store = Store::open(&path)?;
-        let vm = store.environment_create("Shared build VM", 1024, 1, false)?;
+        let vm = store.environment_create("Shared build VM", 1024, 1, false, &Default::default(), None)?;
         let a = store.create("First", "ws://127.0.0.1:1", &[], None)?;
         store.bind_environment(&a.id, &vm.id)?;
         store.ensure_target_selection(&a.id)?;
@@ -751,7 +751,7 @@ mod tests {
     async fn stopping_a_shared_vm_disconnects_all_users_but_keeps_selection() -> Result<()> {
         let root = tempfile::tempdir()?;
         let store = Store::open(&root.path().join("db"))?;
-        let vm = store.environment_create("Shared", 1024, 1, false)?;
+        let vm = store.environment_create("Shared", 1024, 1, false, &Default::default(), None)?;
         let selection = vec![Selection {
             id: format!("vm-{}", vm.id),
             cwd: "/workspace".into(),

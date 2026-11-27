@@ -121,6 +121,14 @@ generation. Prompt previews are bounded, read-only and use the selected executor
 global AGENTS inclusion has no independent Codex switch. Existing threads retain
 saved tool schemas and prompt layers until explicitly updated.
 
+Default models are stored per provider (`DefaultModels{codex,claude,preferred}`) via
+`SetDefaultModels`, validated against provider catalogues (no tiers for Claude) and
+exposed as `status.default_models`. The PWA preselects them in New Session, falling
+back to the other provider only when the preferred one reports an exhausted window
+and the other does not; unknown usage is available. `uv run tests/default_models.py`.
+Claude models get editable prompt defaults from the adapter's BASE_INSTRUCTIONS
+without starting the Claude runtime; compose() sends them as instructions.
+
 PluginSettings discovers installed plugins from the selected runtime via `plugin/installed`;
 never hardcode plugin names or edit the shared Codex profile. Server plugin exclusions
 are copied atomically when creating a new session. Old and imported sessions retain
@@ -159,7 +167,9 @@ Claude OAuth uses PKCE and a single-use expiring code#state transaction. Tokens
 remain private in `claude/account.json` (0600); receipts retain only code digests.
 Disconnect is local, not upstream revocation. The adapter uses HTTP/SSE, local
 compaction, translated tools and signed-thinking replay; unsupported content and
-truncation fail explicitly without retries. Hosted tools, deferred tool_search and
+truncation fail explicitly without retries. Claude inference warnings retain bounded
+upstream details locally. Session errors use safe explanations; reject inline
+images above the encoded size limit before sending them to Claude. Hosted tools, deferred tool_search and
 external image URLs are unsupported. Never route GPT requests through this adapter.
 Older mixed GPT threads require explicit migration, not guessed provider routing,
 recreation or direct Codex SQLite/rollout edits. Migration procedure and script:
@@ -200,7 +210,26 @@ selection explicitly disables execution targets.
   preserves disks; restart requires reconnect. Delete requires stopped state and
   no current/staged selections, preserving shared bases and conversations. Detach
   checks idle/decision/queue/goal/job guards; disconnected attachments require stop.
-  Host shares, host cache service and reset are not implemented.
+  Each overlay keeps an indirect GC root to its exact base (`base-image-root`).
+  Per-VM `EnvironmentConfig` (src/vm_provision.rs) applies at the next start:
+  packages are nixpkgs attributes built on the host into one buildEnv from the
+  VM's own pin (`nix flake metadata`; empty = host `nixpkgs` registry), rooted in
+  the VM directory, realised in the guest and set as `/nix/var/nix/profiles/demodex`
+  (PATH via /etc/profile.local and the executor). Unfree needs the explicit flag.
+  The optional host cache is one daemon-owned harmonia on a private socket,
+  signed with a daemon key and reached via QEMU `guestfwd` 10.0.2.100:80 (works
+  with isolated networking); it exposes the whole host store read-only. virtiofs
+  shares run one unprivileged virtiofsd per share (memfd-backed RAM), host paths
+  canonicalized, with symlink components rejected at configuration and attach;
+  never `/`, home or its ancestors or the state directory; `:ro`
+  is enforced host-side. Added shares attach live (vm run's private control.sock:
+  virtiofsd + QMP hot-plug into reserved pcie-root-ports, then guest mount);
+  failed guest mounts can retry on a subsequent save. Removed/changed shares wait
+  for the next start. Per-VM/cache Unix sockets must work
+  beyond the 108-byte address limit: children bind relative names in their directory,
+  Rust code connects/binds via `vm::SocketDir` (`/proc/self/fd/N` alias). The keyring option enables lingering and an
+  auto-unlocked gnome-keyring user unit (protected only by the VM disk).
+  Reset is not implemented.
 - OCI containers use locally available Docker/Podman images, private persistent
   workspace/home, isolated per-container bridges, resource limits, dropped
   capabilities and loopback executor ports. Never mount host home or engine socket.
@@ -231,6 +260,23 @@ networking shared. Native host mode carries the service user's full authority.
 `--codex-home` explicitly shares a profile; never copy credentials or assume
 processes coordinate refresh. Dedicated login uses chatgptDeviceCode. External
 app-server/executor isolation belongs to the operator.
+
+## Terminal sessions (Antigravity CLI)
+
+Sessions with `terminal` set are a tmux session `demodex-<id>` in one VM running
+`agy` through a login shell; they have no Codex thread and dispatch rejects all
+thread operations for them. Demodex is only a view (Google's terms allow a human
+driving the unmodified CLI interactively): never type, queue, schedule, inject
+prompts or start `agy` without an explicit user action, and never parse output
+into transcripts. `Api::Terminal` views are connection-owned: per view the daemon
+runs `ssh -tt … tmux attach-session` on a local PTY (resize via the PTY), passes
+bytes through without storing them and stops reading at 256 KiB unacknowledged.
+States come from `tmux list-panes` (`remain-on-exit`), polled per VM; resume IDs
+from agy's own conversation_summaries.db (copied read-only, matched by workspace
+and start time, skipped when ambiguous). Summary copies use private files, bounded
+streaming and a read deadline. Restart runs `agy --conversation <id>`
+or a fresh `agy`; archive kills the tmux session, keeping files. The browser
+renders with the vt100 crate; links are listed only for explicit Copy/Open.
 
 ## Browser, history and content
 
@@ -307,6 +353,8 @@ Private STT uses the Rust Unix-socket worker and SSH bridge; see
 `crates/stt/README.md` and its shell.nix. Model GGUF is provisioned separately;
 no runtime cloud audio/model requests. `--stt-config`/`services.demodex.sttConfig`
 enables it with strict SSH verification; no configuration means disabled.
+The worker unloads its model after `--idle-unload-secs` (default 900) and reloads
+it in parallel with the next recording; unloading never interrupts a held slot.
 
 Voice is an authenticated, connection-owned Api::Voice stream, outside operation
 receipts/transcript events. Bound and sequence 16 kHz mono PCM chunks. Browser
@@ -324,6 +372,23 @@ received prefixes of failed/cancelled streams. Audio is not stored in SQLite or
 sent to the agent; no pruning/deletion UI exists. Durably spool before forwarding;
 acknowledge only saved samples. Atomically publish FLAC/metadata, delete PCM only
 after successful encoding, recover interrupted spools and drain jobs on shutdown.
+
+Spoken replies (TTS) are opt-in per session and per viewer connection. `--tts-config`
+/`services.demodex.ttsConfig` (JSON: socket, model, voice, optional voice_description
+named to the model in the hint, max_characters=512, timeout_seconds) points at a Unix socket serving `POST /v1/audio/speech`;
+no configuration means disabled. With optional `ssh` {destination, identity_file, known_hosts_file} the
+socket is remote: each request runs `ssh -W socket destination` (strict host keys, batch auth, no remote
+helper or standing tunnel); ssh stderr is reported on failure. `src/speech.rs` keeps in-memory listener counts
+per session; `Api::SpeechListener` registrations are owned by the Wormhole
+connection and released on disconnect, so the tool stays enabled only while some
+viewer has it on. Prompt/steer/queue append a separate `<demodex-speech>` text item
+after the user text: enabled while listeners exist, one disabled note after it was
+announced. `demodex.speak` exists only on threads started with it; it errors without
+a listener or above the limit (no chunking), serializes synthesis (Content-Length or chunked responses), stores 0600 WAV
+under `<data-dir>/speech/` indexed in `speech_clips`, and replays duplicate call IDs.
+`ReadSpeechClip` is read-only and session-scoped. Browsers keep the opt-in in
+sessionStorage; only that tab auto-plays live completions in the visible selected
+session. `uv run tests/speech.py` uses mock inference and a mock TTS socket.
 
 ## Build, checks and deployment
 
@@ -343,7 +408,7 @@ RUSTC_WORKSPACE_WRAPPER="$PWD/tools/clippy-nightly.sh" cargo check --locked --al
 Use `-j 2` for memory constraints. Run relevant `uv run tests/<suite>.py` checks:
 `rust_web`, `pwa`, `rich_messages`, `share`, `host`, `targets`, `tailscale_auth`,
 `prompt_settings`, `context_window`, `runtime_features`, `runtime_startup`,
-`provider_isolation`, `file_hosts`, `project_git`, `takeover`, `notifications`,
+`provider_isolation`, `speech`, `default_models`, `file_hosts`, `project_git`, `takeover`, `notifications`,
 `vm_delete`, `ssh`, `container`, `voice`. Inspect each fixture's build-path/env
 requirements; browser tests need Chrome. Most runtime suites use disposable real
 Codex profiles without inference. Voice also has demodex-stt and voice library
@@ -355,6 +420,10 @@ binary paths before using `vm_boot.py` or `managed.py`. `real_sessions.py` is op
 and makes paid model calls. History benchmarks use `tests/history_benchmark.py`
 with an optimized binary and disposable daemon; keep private snapshots out of Git.
 
+Releases bundle the Apteronotus score player with `build-web.py --apteronotus-url`,
+which downloads the pkg published by github.com/0x53A/apteronotus Pages at build
+time into a content-addressed asset directory; `--apteronotus-pkg` is for local
+player development only. Never reuse player files from old releases.
 Development outputs are `target/rust-pwa/debug/demodex` and `web/.rust-dist`.
 Deployment uses `cargo build --release --locked` and the release binary; debug
 history reconstruction is much slower. `nix/package.nix` builds the native daemon

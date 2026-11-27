@@ -175,7 +175,7 @@ mod integration_tests {
     #[ignore = "requires built DEMODEX_WEB and local Chrome/uv; disposable cached fixture only"]
     async fn claude_usage_browser() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let service = crate::Service::open(crate::Config {stt:None, data_dir:root.path().join("state"),vm_image:None,host_workspace:None,codex_home:None})?;
+        let service = crate::Service::open(crate::Config {stt:None, tts:None, data_dir:root.path().join("state"),vm_image:None,host_workspace:None,codex_home:None})?;
         let c = service.manager.claude.get().unwrap();
         signed_in(c).await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;

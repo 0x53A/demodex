@@ -37,6 +37,10 @@ struct Machine {
     tunnel: Option<Child>,
     ssh_port: u16,
     target: Option<Target>,
+    /// Shares mounted in this boot.
+    shares: Vec<demodex_protocol::FolderShare>,
+    /// Devices attached to QEMU that still need a guest mount.
+    pending_shares: HashMap<String, (demodex_protocol::FolderShare, String)>,
 }
 
 struct ContainerRuntime {
@@ -56,6 +60,7 @@ pub struct Orchestrator {
     containers: Mutex<HashMap<String, ContainerRuntime>>,
     ssh: Mutex<HashMap<String, crate::ssh::Engine>>,
     pub(crate) jobs: Mutex<HashMap<String, JoinHandle<()>>>,
+    host_cache: Mutex<Option<crate::vm_provision::HostCache>>,
 }
 
 impl Orchestrator {
@@ -716,6 +721,7 @@ impl Orchestrator {
             machines: Mutex::new(HashMap::new()),
             containers: Mutex::new(HashMap::new()),
             ssh: Mutex::new(HashMap::new()),
+            host_cache: Mutex::new(None),
             jobs: Mutex::new(HashMap::new()),
         })
     }
@@ -1189,24 +1195,173 @@ impl Orchestrator {
         unreachable!("bounded saved-thread scan always returns its last page")
     }
 
-    pub fn create(
-        &self,
-        name: &str,
-        memory_mib: u32,
-        cpus: u16,
-        internet: bool,
-    ) -> Result<Environment> {
+    fn validate_config(&self, config: &demodex_protocol::EnvironmentConfig) -> Result<demodex_protocol::EnvironmentConfig> {
+        let home = std::env::var_os("HOME").map(PathBuf::from).context("HOME is not set")?;
+        crate::vm_provision::validate(config, &home, &self.root)
+    }
+
+    pub async fn create(&self, input: &demodex_protocol::NewEnvironment) -> Result<Environment> {
+        let name = input.name.trim();
         ensure!(
-            !name.trim().is_empty() && name.len() <= 120,
+            !name.is_empty() && name.len() <= 120,
             "name must be 1–120 characters"
         );
         ensure!(
-            (512..=65536).contains(&memory_mib) && (1..=32).contains(&cpus),
+            (512..=65536).contains(&input.memory_mib) && (1..=32).contains(&input.cpus),
             "invalid VM resource limits"
         );
-        self.manager
-            .store
-            .environment_create(name.trim(), memory_mib, cpus, internet)
+        let config = self.validate_config(&input.config)?;
+        // Resolve eagerly so an unknown reference fails before a VM exists.
+        let pin = if crate::vm_provision::wants_packages(&config) {
+            Some(crate::vm_provision::resolve_pin(&config.nixpkgs).await?)
+        } else {
+            None
+        };
+        self.manager.store.environment_create(
+            name,
+            input.memory_mib,
+            input.cpus,
+            input.internet,
+            &config,
+            pin.as_ref(),
+        )
+    }
+
+    /// Shares of a running VM, for display next to the saved configuration.
+    pub(crate) async fn running_shares(&self, id: &str) -> Option<Vec<demodex_protocol::FolderShare>> {
+        self.machines.lock().await.get(id).filter(|m| m.target.is_some()).map(|m| m.shares.clone())
+    }
+
+    /// Attach saved shares that a running VM does not have yet. Changed or
+    /// removed shares wait for the next start: unmounting can fail or race with
+    /// open files, and remounting a guest path would shadow the old share.
+    async fn add_live_shares(&self, id: &str, config: &demodex_protocol::EnvironmentConfig) -> Result<()> {
+        let directory = self.directory(id).join("machine");
+        for share in &config.shares {
+            let (port, pending) = {
+                let machines = self.machines.lock().await;
+                let Some(machine) = machines.get(id).filter(|m| m.target.is_some()) else { return Ok(()) };
+                if machine.shares.iter().any(|mounted| mounted.guest == share.guest) {
+                    continue;
+                }
+                (machine.ssh_port, machine.pending_shares.get(&share.guest).cloned())
+            };
+            let tag = match pending {
+                Some((attached, tag)) if attached == *share => tag,
+                Some(_) => continue,
+                None => {
+                    let tag = crate::vm::add_share(&directory, &crate::vm::AddShare {
+                        host: share.host.clone().into(),
+                        writable: share.writable,
+                    })
+                    .await
+                    .with_context(|| format!("could not attach {} live", share.host))?;
+                    if let Some(machine) = self.machines.lock().await.get_mut(id) {
+                        machine.pending_shares.insert(share.guest.clone(), (share.clone(), tag.clone()));
+                    }
+                    tag
+                }
+            };
+            let guest = crate::vm_provision::sh(&share.guest);
+            let quoted_tag = crate::vm_provision::sh(&tag);
+            let mut command = self.ssh(id, port);
+            command.arg(format!(
+                "if mountpoint -q {guest}; then test \"$(findmnt -n -o SOURCE -M {guest})\" = {quoted_tag}; exit $?; fi; \
+                 for i in $(seq 50); do sudo mkdir -p {guest} && sudo mount -t virtiofs {quoted_tag} {guest} 2>/dev/null && exit 0; sleep 0.2; done; \
+                 echo 'share device did not appear in the VM' >&2; exit 1"
+            ));
+            tokio::time::timeout(Duration::from_secs(20), run(&mut command))
+                .await
+                .context("waiting for the guest share mount timed out")?
+                .with_context(|| format!("attached {} but could not mount it at {}", share.host, share.guest))?;
+            if let Some(machine) = self.machines.lock().await.get_mut(id) {
+                machine.pending_shares.remove(&share.guest);
+                machine.shares.push(share.clone());
+            }
+        }
+        Ok(())
+    }
+
+    /// Replace the configuration. Running VMs apply it at their next start,
+    /// except newly added shares, which are attached immediately.
+    pub async fn configure(&self, id: &str, config: &demodex_protocol::EnvironmentConfig, refresh_pin: bool) -> Result<Environment> {
+        let environment = self.manager.store.environment(id)?;
+        let config = self.validate_config(config)?;
+        let pin = match environment.pin {
+            Some(pin) if !refresh_pin && pin.reference == pin_reference(&config.nixpkgs) => Some(pin),
+            _ if crate::vm_provision::wants_packages(&config) || refresh_pin => {
+                Some(crate::vm_provision::resolve_pin(&config.nixpkgs).await?)
+            }
+            _ => None,
+        };
+        let _jobs = self.jobs.lock().await;
+        self.manager.store.environment_configure(id, &config, pin.as_ref())?;
+        let live = self.add_live_shares(id, &config).await;
+        self.manager.changed();
+        live.context("configuration saved; it applies at the next start")?;
+        let mut environment = self.manager.store.environment(id)?;
+        environment.running_shares = self.running_shares(id).await;
+        Ok(environment)
+    }
+
+    /// Build the package profile on the host before booting, so failures are
+    /// reported without touching the guest.
+    async fn prepare_packages(&self, environment: &Environment) -> Result<Option<PathBuf>> {
+        let config = &environment.config;
+        if !crate::vm_provision::wants_packages(config) {
+            return Ok(None);
+        }
+        let pin = match &environment.pin {
+            Some(pin) if pin.reference == pin_reference(&config.nixpkgs) => pin.clone(),
+            _ => {
+                let pin = crate::vm_provision::resolve_pin(&config.nixpkgs).await?;
+                self.manager.store.environment_configure(&environment.id, config, Some(&pin))?;
+                pin
+            }
+        };
+        let link = self.directory(&environment.id).join("packages");
+        Ok(Some(crate::vm_provision::build_packages(config, &pin, &link).await?))
+    }
+
+    async fn ensure_host_cache(&self) -> Result<(PathBuf, String)> {
+        let mut cache = self.host_cache.lock().await;
+        if let Some(running) = cache.as_mut()
+            && running.alive()
+        {
+            return Ok((running.socket.clone(), running.public_key.clone()));
+        }
+        let started = crate::vm_provision::HostCache::start(&self.root).await?;
+        let result = (started.socket.clone(), started.public_key.clone());
+        *cache = Some(started);
+        Ok(result)
+    }
+
+    /// Copy a store closure into the guest over SSH when the cache is unavailable.
+    async fn import_closure(&self, id: &str, ssh_port: u16, path: &Path) -> Result<()> {
+        if run(self.ssh(id, ssh_port).arg(format!("test -e {}", quote(&path.to_string_lossy())))).await.is_ok() {
+            return Ok(());
+        }
+        let closure = run(Command::new("nix-store").arg("-qR").arg(path)).await?;
+        let mut export = Command::new("nix-store")
+            .arg("--export")
+            .args(closure.lines())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()?;
+        let pipe: Stdio = export
+            .stdout
+            .take()
+            .context("export pipe unavailable")?
+            .try_into()?;
+        let imported = run(self
+            .ssh(id, ssh_port)
+            .arg("sudo nix-store --import >/dev/null")
+            .stdin(pipe))
+        .await;
+        ensure!(export.wait().await?.success(), "Nix closure export failed");
+        imported?;
+        Ok(())
     }
 
     pub async fn start(self: &Arc<Self>, id: &str) -> Result<()> {
@@ -1279,6 +1434,16 @@ impl Orchestrator {
             .await?;
         let directory = self.directory(id);
         std::fs::create_dir_all(&directory)?;
+        let config = &environment.config;
+        if crate::vm_provision::wants_packages(config) {
+            self.manager.store.environment_status(id, "building packages", None)?;
+        }
+        let packages = self.prepare_packages(environment).await?;
+        let cache = if config.host_cache {
+            Some(self.ensure_host_cache().await?)
+        } else {
+            None
+        };
         let machine_dir = directory.join("machine");
         if !machine_dir.exists() {
             let base = self.base_image().await?;
@@ -1321,10 +1486,26 @@ impl Orchestrator {
                 machine.ssh_port
             } else {
                 let port = free_port()?;
-                let config = machine_dir.join("vm.json");
-                let mut definition: Value = serde_json::from_slice(&std::fs::read(&config)?)?;
+                let definition_path = machine_dir.join("vm.json");
+                let mut definition: Value = serde_json::from_slice(&std::fs::read(&definition_path)?)?;
                 definition["ssh_port"] = json!(port);
-                std::fs::write(&config, serde_json::to_vec_pretty(&definition)?)?;
+                definition["cache"] = json!(cache.is_some());
+                definition["shares"] = json!(config.shares.iter().map(|share| crate::vm::Share { host: share.host.clone().into(), writable: share.writable }).collect::<Vec<_>>());
+                if let Some((socket, _)) = &cache {
+                    use std::os::unix::fs::PermissionsExt;
+                    let exe = std::env::current_exe()?;
+                    let script = machine_dir.join("cache-proxy");
+                    std::fs::write(&script, format!("#!/bin/sh\nexec {} vm cache-proxy {}\n", quote(&exe.to_string_lossy()), quote(&socket.to_string_lossy())))?;
+                    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700))?;
+                }
+                std::fs::write(&definition_path, serde_json::to_vec_pretty(&definition)?)?;
+                if let Some(base) = definition["base"].as_str() {
+                    // Overlays depend on their exact base; keep it alive across base rebuilds.
+                    let store_path: PathBuf = Path::new(base).components().take(4).collect();
+                    run(Command::new("nix-store").arg("--realise").arg(&store_path).arg("--add-root").arg(directory.join("base-image-root")))
+                        .await
+                        .context("root the VM base image")?;
+                }
                 let mut command = Command::new(std::env::current_exe()?);
                 command.arg("vm").arg("run").arg(&machine_dir);
                 let child = spawn_logged(command, &directory.join("console.log"))?;
@@ -1335,6 +1516,8 @@ impl Orchestrator {
                         tunnel: None,
                         ssh_port: port,
                         target: None,
+                        shares: config.shares.clone(),
+                        pending_shares: HashMap::new(),
                     },
                 );
                 port
@@ -1357,38 +1540,19 @@ impl Orchestrator {
             .store
             .environment_status(id, "provisioning", None)?;
         let codex = find_binary("codex")?;
-        if run(self
-            .ssh(id, ssh_port)
-            .arg(format!("test -x {}", quote(&codex.to_string_lossy()))))
-        .await
-        .is_err()
+        self.import_closure(id, ssh_port, codex.parent().unwrap().parent().unwrap()).await?;
+        if let Some(path) = &packages
+            && cache.is_none()
         {
-            let closure = run(Command::new("nix-store")
-                .arg("-qR")
-                .arg(codex.parent().unwrap().parent().unwrap()))
-            .await?;
-            let mut export = Command::new("nix-store")
-                .arg("--export")
-                .args(closure.lines())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .kill_on_drop(true)
-                .spawn()?;
-            let pipe: Stdio = export
-                .stdout
-                .take()
-                .context("export pipe unavailable")?
-                .try_into()?;
-            let imported = run(self
-                .ssh(id, ssh_port)
-                .arg("sudo nix-store --import >/dev/null")
-                .stdin(pipe))
-            .await;
-            ensure!(export.wait().await?.success(), "Nix closure export failed");
-            imported?;
+            self.import_closure(id, ssh_port, path).await?;
         }
+        let script = crate::vm_provision::guest_script(config, packages.as_deref(), cache.as_ref().map(|(_, key)| key.as_str()));
+        run(self.ssh(id, ssh_port).arg(script))
+            .await
+            .context("apply VM configuration in the guest")?;
         let service = format!(
-            "systemctl is-active --quiet demodex-executor || (sudo systemctl reset-failed demodex-executor 2>/dev/null; sudo systemd-run --unit=demodex-executor --uid=worker --working-directory=/workspace --setenv=HOME=/home/worker --setenv=PATH=/run/current-system/sw/bin {} exec-server --listen ws://127.0.0.1:4501)",
+            "systemctl is-active --quiet demodex-executor || (sudo systemctl reset-failed demodex-executor 2>/dev/null; sudo systemd-run --unit=demodex-executor --uid=worker --working-directory=/workspace --setenv=HOME=/home/worker --setenv=PATH={}/bin:/run/current-system/sw/bin {} exec-server --listen ws://127.0.0.1:4501)",
+            crate::vm_provision::PROFILE,
             quote(&codex.to_string_lossy())
         );
         run(self.ssh(id, ssh_port).arg(service)).await?;
@@ -1408,8 +1572,17 @@ impl Orchestrator {
         ]);
         let mut tunnel = spawn_logged(tunnel_command, &directory.join("tunnel.log"))?;
         wait_port(executor_port, &mut tunnel).await?;
-        // Probe the actual remote executor, not merely the forwarding socket.
-        probe_executor(executor_port).await?;
+        // Probe the actual remote executor, not merely the forwarding socket. A cold
+        // guest can take several seconds to load Codex after boot.
+        let mut probe = probe_executor(executor_port).await;
+        for _ in 0..30 {
+            if probe.is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            probe = probe_executor(executor_port).await;
+        }
+        probe.context("VM executor did not answer")?;
         let target = Target {
             id: format!("vm-{id}-{}", uuid::Uuid::new_v4().simple()),
             url: format!("ws://127.0.0.1:{executor_port}"),
@@ -1447,6 +1620,20 @@ impl Orchestrator {
                 directory.join("known_hosts").display()
             ));
         command
+    }
+    /// SSH command into a fully started VM as `worker`; append the remote command.
+    pub(crate) async fn guest_command(&self, id: &str, tty: bool) -> Result<Command> {
+        let port = {
+            let machines = self.machines.lock().await;
+            let machine = machines.get(id).filter(|m| m.target.is_some()).context("the VM is not running; start it from Environments")?;
+            machine.ssh_port
+        };
+        let mut command = self.ssh_base(id, port);
+        if tty {
+            command.arg("-tt");
+        }
+        command.arg("worker@127.0.0.1");
+        Ok(command)
     }
     fn ssh(&self, id: &str, port: u16) -> Command {
         let mut command = self.ssh_base(id, port);
@@ -1508,6 +1695,8 @@ impl Orchestrator {
         let environment = self.manager.store.environment(id)?;
         ensure!(self.manager.store.environment_users(id)?.is_empty(),
             "Detach executors from every session before deleting this VM");
+        ensure!(self.manager.store.active_terminal_sessions(id)? == 0,
+            "Archive the Antigravity sessions in this VM before deleting it");
         ensure!(environment.status == "stopped" && !self.machines.lock().await.contains_key(id)
             && jobs.get(id).is_none_or(|job| job.is_finished()),
             "Stop the VM before deleting it");
@@ -2108,6 +2297,9 @@ impl Orchestrator {
         for container in self.manager.store.containers().unwrap_or_default() {
             let _ = self.stop_container(&container.id).await;
         }
+        if let Some(cache) = self.host_cache.lock().await.take() {
+            cache.stop().await;
+        }
         if let Some(mut runtime) = self.runtime.lock().await.take() {
             runtime.rpc.close();
             terminate(&mut runtime.child).await;
@@ -2147,6 +2339,9 @@ async fn runtime_feature_catalog(rpc: &Rpc) -> Result<Vec<Value>> {
     Ok(result)
 }
 
+fn pin_reference(nixpkgs: &str) -> &str {
+    if nixpkgs.is_empty() { "nixpkgs" } else { nixpkgs }
+}
 fn free_port() -> Result<u16> {
     Ok(std::net::TcpListener::bind("127.0.0.1:0")?
         .local_addr()?

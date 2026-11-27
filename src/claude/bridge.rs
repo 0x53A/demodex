@@ -33,6 +33,29 @@ fn full(status: StatusCode, value: Value) -> Response<Body> {
         )
         .unwrap()
 }
+fn provider_error(status: StatusCode, message: &str) -> Response<Body> {
+    full(
+        status,
+        json!({"error":{"message":message,"type":"provider_error"}}),
+    )
+}
+
+fn upstream_error_message(status: StatusCode) -> String {
+    let description = match status.as_u16() {
+        400 | 422 => "rejected the inference request",
+        401 => "could not authenticate the Claude account",
+        402 => "requires payment for this request",
+        403 => "denied access to the requested resource",
+        404 => "could not find the requested model or resource",
+        413 => "rejected the request because it is too large",
+        429 => "rate-limited the request",
+        529 => "is overloaded",
+        500..=599 => "encountered a server error",
+        _ => "returned an unexpected response",
+    };
+    format!("Claude {description} (HTTP {}).", status.as_u16())
+}
+
 pub(super) async fn start(claude: Arc<Claude>) -> Result<Bridge> {
     let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
     let url = format!("http://{}/v1", listener.local_addr()?);
@@ -49,7 +72,7 @@ pub(super) async fn start(claude: Arc<Claude>) -> Result<Bridge> {
                     let Ok((stream,_))=incoming else{break;};let Some(account)=weak.upgrade() else{break;};
                     let key=secret.clone();let cancel=stopped.clone();let streams=jobs.clone();
                     jobs.spawn(async move{let service=service_fn(move |r|{let a=account.clone();let k=key.clone();let streams=streams.clone();async move{
-                        let response=match request(a,&k,r,&streams).await {Ok(r)=>r,Err(e)=>{ #[cfg(test)] eprintln!("BRIDGE ERROR: {e}"); tracing::warn!("Claude bridge request failed: {}", super::clip(&format!("{e:#}"))); full(StatusCode::BAD_GATEWAY,json!({"error":{"message":e.to_string(),"type":"provider_error"}})) }};
+                        let response=match request(a,&k,r,&streams).await {Ok(r)=>r,Err(e)=>{ #[cfg(test)] eprintln!("BRIDGE ERROR: {e}"); tracing::warn!("Claude bridge request failed: {}", super::clip(&format!("{e:#}"))); provider_error(StatusCode::BAD_GATEWAY, &e.to_string()) }};
                         Ok::<_,Infallible>(response)
                     }});
                     tokio::select!{_=cancel.cancelled()=>{},_=hyper::server::conn::http1::Builder::new().serve_connection(TokioIo::new(stream),service)=>{}}
@@ -113,7 +136,14 @@ async fn request(
         "Claude uses local Codex compaction; remote compaction is unsupported"
     );
     let capabilities = claude.model(model).await?;
-    let translated = translate::request(&input, &capabilities)?;
+    let translated = match translate::request(&input, &capabilities) {
+        Ok(translated) => translated,
+        Err(error) if error.is::<translate::ImageTooLarge>() => {
+            tracing::warn!(%model, "Claude request rejected: {error}");
+            return Ok(provider_error(StatusCode::BAD_REQUEST, &error.to_string()));
+        }
+        Err(error) => return Err(error),
+    };
     let access = claude.access().await?;
     let upstream = super::anthropic_headers(
         claude.client.post(format!("{}/v1/messages", claude.api)),
@@ -130,8 +160,13 @@ async fn request(
     if !status.is_success() {
         // Log only Anthropic's error type/message (bounded) locally for diagnosis. The full
         // body is never logged or returned, since it can echo prompts or credentials.
-        let detail = match tokio::time::timeout(Duration::from_secs(5), response.bytes()).await {
-            Ok(Ok(body)) if body.len() <= 64 * 1024 => super::error_summary(&body),
+        let detail = match tokio::time::timeout(
+            Duration::from_secs(5),
+            super::read_json(response, 64 * 1024),
+        )
+        .await
+        {
+            Ok(Ok(body)) => super::error_summary_value(&body),
             _ => "error body unavailable".into(),
         };
         tracing::warn!(
@@ -139,10 +174,7 @@ async fn request(
             status.as_u16()
         );
         // Do not echo provider response bodies (which can contain prompts or credentials).
-        return Ok(full(
-            status,
-            json!({"error":{"message":format!("Claude inference failed (HTTP {})",status.as_u16()),"type":"provider_error"}}),
-        ));
+        return Ok(provider_error(status, &upstream_error_message(status)));
     }
     let (sender, receiver) =
         tokio::sync::mpsc::channel::<Result<Bytes, Box<dyn std::error::Error + Send + Sync>>>(16);
@@ -170,7 +202,10 @@ async fn request(
             ensure!(converter.finished,"Claude stream ended before completion");
             Ok(())
         }.await;
-        if let Err(error) = work { let _ = sender.send(Ok(Bytes::from(converter.failure(&error.to_string())))).await; }
+        if let Err(error) = work {
+            tracing::warn!("Claude inference stream failed: {}", super::clip(&error.to_string()));
+            let _ = sender.send(Ok(Bytes::from(converter.failure(&error.to_string())))).await;
+        }
     });
     let stream = futures_util::stream::unfold(receiver, |mut rx| async move {
         rx.recv().await.map(|v| (v.map(Frame::data), rx))

@@ -46,6 +46,25 @@ pub struct Session {
     pub effective_sandbox: Option<serde_json::Value>,
     pub context_usage: serde_json::Value,
     pub presentation: Presentation,
+    /// Present for terminal-backed sessions (Antigravity CLI in a VM tmux session).
+    /// These have no Codex thread and accept no prompts or model controls.
+    #[serde(default)]
+    pub terminal: Option<TerminalSession>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct TerminalSession {
+    pub environment_id: String,
+    pub cwd: String,
+    /// `running`, `exited`, `missing` (no tmux session, e.g. after a VM restart),
+    /// `stopped` (archived; process ended by Demodex) or `unknown` (VM not running).
+    pub state: String,
+    pub exit_status: Option<i32>,
+    /// Antigravity conversation to resume, when known.
+    pub conversation: Option<String>,
+    /// `working` or `idle` from agy's persisted run status of that conversation,
+    /// while the process runs; absent when unknown.
+    #[serde(default)]
+    pub activity: Option<String>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct ProjectGit {
@@ -117,6 +136,53 @@ pub struct Environment {
     pub internet: bool,
     pub status: String,
     pub error: Option<String>,
+    /// Applied at the next start; the running VM keeps its boot-time configuration.
+    pub config: EnvironmentConfig,
+    /// Resolved nixpkgs source for VM packages; absent until packages are first resolved.
+    pub pin: Option<NixpkgsPin>,
+    /// Shares mounted in the running VM (boot-time plus live-added); absent when
+    /// not running. Differences to `config.shares` apply at the next start.
+    #[serde(default)]
+    pub running_shares: Option<Vec<FolderShare>>,
+}
+
+/// Declarative VM additions. Packages are built on the host from the VM's own
+/// nixpkgs pin and installed into a Demodex-managed guest profile.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, WormholeTransmaterializable)]
+#[serde(default)]
+pub struct EnvironmentConfig {
+    /// Nixpkgs attribute paths, for example `ripgrep` or `python3Packages.numpy`.
+    pub packages: Vec<String>,
+    pub allow_unfree: bool,
+    /// Flake reference for the VM's nixpkgs; empty means the host's `nixpkgs` registry entry.
+    pub nixpkgs: String,
+    /// Serve the host's /nix/store read-only as a signed binary cache inside the VM.
+    pub host_cache: bool,
+    /// Auto-unlocked Secret Service (gnome-keyring) in a lingering user session.
+    pub keyring: bool,
+    /// virtiofs host folder shares, mounted at boot.
+    pub shares: Vec<FolderShare>,
+}
+impl Default for EnvironmentConfig {
+    fn default() -> Self {
+        Self { packages: vec![], allow_unfree: false, nixpkgs: String::new(), host_cache: true, keyring: false, shares: vec![] }
+    }
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, WormholeTransmaterializable)]
+pub struct FolderShare {
+    pub host: String,
+    pub guest: String,
+    pub writable: bool,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct NixpkgsPin {
+    /// The configured reference, or `nixpkgs` for the host registry default.
+    pub reference: String,
+    /// Locked URL reported by `nix flake metadata`.
+    pub url: String,
+    pub nar_hash: String,
+    /// Host store path of the source tree.
+    pub path: String,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct SessionDetail {
@@ -218,12 +284,13 @@ impl Response {
             | Operation::HostSessionWithPrompt { .. }
             | Operation::ExternalSession { .. }
             | Operation::HostSession { .. }
-            | Operation::EnvironmentSession { .. } => Self::Session(serde_json::from_value(value)?),
+            | Operation::EnvironmentSession { .. }
+            | Operation::CreateTerminalSession { .. } => Self::Session(serde_json::from_value(value)?),
             Operation::Detail { .. } => Self::Detail(serde_json::from_value(value)?),
             Operation::Conversation { .. } => Self::Conversation(serde_json::from_value(value)?),
             Operation::Events { .. } => Self::Events(serde_json::from_value(value)?),
             Operation::Environments => Self::Environments(serde_json::from_value(value)?),
-            Operation::CreateEnvironment { .. } => {
+            Operation::CreateEnvironment { .. } | Operation::UpdateEnvironment { .. } => {
                 Self::Environment(serde_json::from_value(value)?)
             }
             _ => Self::Record(CodexRecord(value)),
@@ -244,6 +311,11 @@ pub enum Login {
 pub enum Api {
     /// Ephemeral, connection-owned audio. Never enters durable mutation receipts.
     Voice { command: VoiceCommand, reply: RpcReplyPort<Result<VoiceReply, String>> },
+    /// Connection-owned terminal views of terminal sessions; closed with the connection.
+    /// Bytes are passed through; the daemon never records or interprets them.
+    Terminal { command: TerminalCommand, reply: RpcReplyPort<Result<(), String>> },
+    /// Connection-owned spoken-reply listener; released when the connection closes.
+    SpeechListener { session: String, enabled: bool, reply: RpcReplyPort<Result<(), String>> },
     Call {
         request_id: String,
         operation: Operation,
@@ -305,6 +377,8 @@ pub enum Operation {
     StartRuntime,
     SetRuntimeFeature { name: String, enabled: Option<bool> },
     SetDefaultSandbox { sandbox: Option<Sandbox> },
+    /// Per-provider New Session model defaults; preselection only.
+    SetDefaultModels { settings: DefaultModels },
     RestartRuntime,
     RestartClaudeRuntime,
     Login,
@@ -392,6 +466,8 @@ pub enum Operation {
     UploadFile { id: String, name: String, data: String },
     /// Read a previously uploaded image on its captured executor.
     ReadUploadedImage { id: String, path: String },
+    /// Read a recorded demodex.speak clip, encoded as base64 WAV.
+    ReadSpeechClip { id: String, clip: String },
     UploadImage {
         id: String,
         bytes: Vec<u8>,
@@ -458,6 +534,23 @@ pub enum Operation {
     },
     DeleteEnvironment {
         id: String,
+    },
+    /// Create a terminal-backed Antigravity CLI session in a running VM.
+    CreateTerminalSession {
+        input: NewTerminalSession,
+    },
+    /// Start the terminal session's command again: `agy --resume <conversation>`
+    /// when known and `fresh` is false, otherwise a new `agy` conversation.
+    RestartTerminalSession {
+        id: String,
+        fresh: bool,
+    },
+    /// Replace the VM configuration, applied at its next start. `refresh_pin`
+    /// re-resolves the nixpkgs reference even when it is unchanged.
+    UpdateEnvironment {
+        id: String,
+        config: EnvironmentConfig,
+        refresh_pin: bool,
     },
     EnvironmentSession {
         id: String,
@@ -534,6 +627,15 @@ pub struct NewEnvironment {
     pub memory_mib: u32,
     pub cpus: u16,
     pub internet: bool,
+    pub config: EnvironmentConfig,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, WormholeTransmaterializable)]
+pub struct NewTerminalSession {
+    pub name: String,
+    pub environment_id: String,
+    /// Existing absolute directory inside the VM.
+    pub cwd: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, WormholeTransmaterializable)]
@@ -572,6 +674,24 @@ pub struct ModelChoice {
     pub model: String,
     pub effort: String,
     pub service_tier: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, WormholeTransmaterializable)]
+#[serde(rename_all = "lowercase")]
+pub enum ModelProvider {
+    #[default]
+    Codex,
+    Claude,
+}
+
+/// New Session preselection. The preferred provider's default is chosen unless
+/// its reported quota is exhausted while the other provider's is not.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, WormholeTransmaterializable)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct DefaultModels {
+    pub codex: Option<ModelChoice>,
+    pub claude: Option<ModelChoice>,
+    pub preferred: ModelProvider,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, WormholeTransmaterializable)]
@@ -656,6 +776,23 @@ pub struct MessageFile {
     pub destination: String,
     pub checks: Vec<FileCheck>,
     pub note: Option<String>,
+}
+
+#[derive(Debug, WormholeTransmaterializable)]
+pub enum TerminalCommand {
+    /// Attach a new view. Output arrives at `sink`; at most 256 KiB stay unacknowledged.
+    Open { id: String, session: String, cols: u16, rows: u16, sink: ActorRef<TerminalOutput> },
+    Input { id: String, data: Vec<u8> },
+    Resize { id: String, cols: u16, rows: u16 },
+    /// Total output bytes processed by the view so far.
+    Ack { id: String, bytes: u64 },
+    Close { id: String },
+}
+#[derive(Clone, Debug, Serialize, Deserialize, WormholeTransmaterializable)]
+pub enum TerminalOutput {
+    Data { id: String, data: Vec<u8> },
+    /// The view ended; no further output follows for this id.
+    Closed { id: String, reason: String },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, WormholeTransmaterializable)]

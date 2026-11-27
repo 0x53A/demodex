@@ -16,6 +16,8 @@
     settings = { PasswordAuthentication = false; KbdInteractiveAuthentication = false; PermitRootLogin = "no"; };
   };
   nix.settings.experimental-features = [ "nix-command" "flakes" ];
+  # Demodex writes the forwarded host-cache substituter and its key here at boot.
+  nix.extraOptions = "!include /etc/nix/demodex.conf";
   nix.nixPath = [ "nixpkgs=${pkgs.path}" "nixos-config=/etc/nixos/configuration.nix" ];
   environment.systemPackages = with pkgs; [ git curl vim tmux ];
   # Provision only a public key, using QEMU's firmware configuration device.

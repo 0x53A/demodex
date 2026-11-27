@@ -26,8 +26,11 @@ mod uploads;
 mod usage;
 mod vm;
 mod vm_lifecycle;
+mod vm_provision;
+mod terminal;
 mod wormhole;
 pub mod voice;
+pub mod speech;
 mod voice_archive;
 
 use manager::Manager;
@@ -168,6 +171,7 @@ pub use demodex_protocol as protocol;
 /// Storage and executor configuration for an embedded service. No network listener.
 pub struct Config {
     pub stt: Option<voice::Config>,
+    pub tts: Option<speech::Config>,
     pub data_dir: std::path::PathBuf,
     pub vm_image: Option<std::path::PathBuf>,
     pub host_workspace: Option<std::path::PathBuf>,
@@ -207,6 +211,7 @@ impl Service {
             .transpose()?;
         let claude = claude::Claude::new(&config.data_dir, codex_home.clone().unwrap_or_else(|| config.data_dir.join("runtime/home")))?;
         let _ = manager.claude.set(claude);
+        if let Some(tts) = config.tts { manager.speech.configure(tts, &config.data_dir)?; }
         let orchestrator = orchestrator::Orchestrator::new(
             manager.clone(),
             config.data_dir.canonicalize()?,
@@ -234,7 +239,8 @@ impl Service {
     }
     /// Hosts should call this periodically while the service is running.
     async fn monitor(&self) -> anyhow::Result<()> {
-        self.orchestrator.monitor().await
+        self.orchestrator.monitor().await?;
+        terminal::poll(self).await
     }
     async fn shutdown(&self) {
         self.voice.shutdown().await;
@@ -258,7 +264,7 @@ mod lifecycle_tests {
     use super::*;
     fn config(root: &std::path::Path) -> Config {
         Config {
-            stt: None,
+            stt: None, tts: None,
             data_dir: root.join("state"),
             vm_image: None,
             host_workspace: None,

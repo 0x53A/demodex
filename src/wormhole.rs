@@ -161,6 +161,8 @@ async fn connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     let (notify_tx, mut notify_rx) = tokio::sync::watch::channel(None::<ractor::ActorRef<Notice>>);
     let call_app = app.clone();
     let mut voice = crate::voice::Connection::default();
+    let mut speech = crate::speech::Listener::new(app.manager.clone());
+    let mut terminals = crate::terminal::Views::default();
     let permits = Arc::new(tokio::sync::Semaphore::new(16));
     let (api, _) = FnActor::<Api>::start_fn(async move |mut ctx| {
         while let Some(message) = ctx.rx.recv().await {
@@ -173,6 +175,22 @@ async fn connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                     {
                         let _ = reply.send(Err(format!("Invalid recording session: {error}")));
                     } else { voice.command(call_app.voice.clone(), command, reply); }
+                }
+                Api::Terminal { command, reply } => {
+                    let result = if !api_authenticated.load(Ordering::Acquire) {
+                        Err("Authentication required".into())
+                    } else {
+                        terminals.command(&call_app, command).await.map_err(|e| format!("{e:#}"))
+                    };
+                    let _ = reply.send(result);
+                }
+                Api::SpeechListener { session, enabled, reply } => {
+                    let result = if !api_authenticated.load(Ordering::Acquire) {
+                        Err("Authentication required".into())
+                    } else {
+                        speech.set(&session, enabled).map_err(|e| format!("{e:#}"))
+                    };
+                    let _ = reply.send(result);
                 }
                 Api::Call {
                     request_id,

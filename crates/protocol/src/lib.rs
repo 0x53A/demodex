@@ -1,5 +1,5 @@
 //! Browser/daemon contract. Bump VERSION for semantic changes, including JSON payloads.
-pub const VERSION: u32 = 59;
+pub const VERSION: u32 = 61;
 /// SHA-256 of normalized wire declarations and pinned transport dependencies.
 pub const SCHEMA_HASH: &str = env!("DEMODEX_PROTOCOL_SCHEMA");
 pub mod links;
@@ -75,6 +75,7 @@ impl Operation {
                 | Self::MessageFiles { .. }
                 | Self::ReadMessageFile { .. }
                 | Self::ReadUploadedImage { .. }
+                | Self::ReadSpeechClip { .. }
                 | Self::Targets
                 | Self::Receipt { .. }
         )

@@ -110,6 +110,10 @@ impl Store {
                session_id TEXT PRIMARY KEY REFERENCES sessions(id),
                environment_id TEXT NOT NULL REFERENCES environments(id));
              CREATE TABLE IF NOT EXISTS runtime_sessions (session_id TEXT PRIMARY KEY REFERENCES sessions(id));
+             CREATE TABLE IF NOT EXISTS terminal_sessions (
+               session_id TEXT PRIMARY KEY REFERENCES sessions(id),
+               environment_id TEXT NOT NULL,
+               cwd TEXT NOT NULL, state TEXT NOT NULL, exit_status INTEGER, conversation TEXT, started_at TEXT);
              CREATE TABLE IF NOT EXISTS host_sessions (
                session_id TEXT PRIMARY KEY REFERENCES sessions(id));
              CREATE TABLE IF NOT EXISTS session_settings (
@@ -136,16 +140,38 @@ impl Store {
              UPDATE environments SET status='stopped', error=NULL;
              UPDATE containers SET status='stopped', error=NULL;
              UPDATE sessions SET status='disconnected', error=NULL;
+             UPDATE terminal_sessions SET state='unknown' WHERE state<>'stopped';
              UPDATE pending SET state='unavailable' WHERE state IN ('pending','responding','delivered');",
         )?;
         crate::notifications::initialize(&connection)?;
         crate::bug_reports::initialize(&connection)?;
+        crate::speech::initialize(&connection)?;
         connection.execute("INSERT INTO session_order(session_id,position) SELECT id, (SELECT COALESCE(MAX(position),0) FROM session_order) + ROW_NUMBER() OVER (ORDER BY created,id) FROM sessions WHERE id NOT IN (SELECT session_id FROM session_order)", [])?;
         let has_engine = connection.prepare("PRAGMA table_info(containers)")?
             .query_map([], |row| row.get::<_, String>(1))?
             .collect::<rusqlite::Result<Vec<_>>>()?.iter().any(|column| column == "engine");
         if !has_engine {
             connection.execute("ALTER TABLE containers ADD COLUMN engine TEXT NOT NULL DEFAULT 'docker'", [])?;
+        }
+        let environment_columns = connection.prepare("PRAGMA table_info(environments)")?
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        // Existing VMs keep their behavior: no packages, shares or keyring. The host
+        // cache only adds a forwarded address, so it is enabled for them as well.
+        if !environment_columns.iter().any(|column| column == "config") {
+            connection.execute("ALTER TABLE environments ADD COLUMN config TEXT NOT NULL DEFAULT '{}'", [])?;
+        }
+        let terminal_columns = connection.prepare("PRAGMA table_info(terminal_sessions)")?
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if !terminal_columns.iter().any(|column| column == "started_at") {
+            connection.execute("ALTER TABLE terminal_sessions ADD COLUMN started_at TEXT", [])?;
+        }
+        if !terminal_columns.iter().any(|column| column == "activity") {
+            connection.execute("ALTER TABLE terminal_sessions ADD COLUMN activity TEXT", [])?;
+        }
+        if !environment_columns.iter().any(|column| column == "pin") {
+            connection.execute("ALTER TABLE environments ADD COLUMN pin TEXT", [])?;
         }
         // Add identities to existing data without replacing sessions or history.
         let ids = connection.prepare("SELECT id FROM sessions WHERE id NOT IN (SELECT session_id FROM session_presentation)")?
@@ -232,38 +258,68 @@ impl Store {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn environment_create(
         &self,
         name: &str,
         memory_mib: u32,
         cpus: u16,
         internet: bool,
+        config: &demodex_protocol::EnvironmentConfig,
+        pin: Option<&demodex_protocol::NixpkgsPin>,
     ) -> Result<Environment> {
         let id = uuid::Uuid::new_v4().to_string();
         self.lock()?.execute(
-            "INSERT INTO environments VALUES(?1,?2,?3,?4,?5,'stopped',NULL)",
-            params![id, name, memory_mib, cpus, internet],
+            "INSERT INTO environments(id,name,memory_mib,cpus,internet,status,error,config,pin) VALUES(?1,?2,?3,?4,?5,'stopped',NULL,?6,?7)",
+            params![id, name, memory_mib, cpus, internet, serde_json::to_string(config)?, pin.map(serde_json::to_string).transpose()?],
         )?;
         self.environment(&id)
+    }
+    pub fn environment_configure(
+        &self,
+        id: &str,
+        config: &demodex_protocol::EnvironmentConfig,
+        pin: Option<&demodex_protocol::NixpkgsPin>,
+    ) -> Result<()> {
+        let changed = self.lock()?.execute(
+            "UPDATE environments SET config=?2,pin=?3 WHERE id=?1",
+            params![id, serde_json::to_string(config)?, pin.map(serde_json::to_string).transpose()?],
+        )?;
+        ensure!(changed == 1, "environment not found");
+        Ok(())
     }
     pub fn environments(&self) -> Result<Vec<Environment>> {
         let db = self.lock()?;
         let mut query = db.prepare(
-            "SELECT id,name,memory_mib,cpus,internet,status,error FROM environments ORDER BY rowid",
+            "SELECT id,name,memory_mib,cpus,internet,status,error,config,pin FROM environments ORDER BY rowid",
         )?;
-        Ok(query
+        let rows = query
             .query_map([], |r| {
-                Ok(Environment {
-                    id: r.get(0)?,
-                    name: r.get(1)?,
-                    memory_mib: r.get(2)?,
-                    cpus: r.get(3)?,
-                    internet: r.get(4)?,
-                    status: r.get(5)?,
-                    error: r.get(6)?,
-                })
+                Ok((
+                    Environment {
+                        id: r.get(0)?,
+                        name: r.get(1)?,
+                        memory_mib: r.get(2)?,
+                        cpus: r.get(3)?,
+                        internet: r.get(4)?,
+                        status: r.get(5)?,
+                        error: r.get(6)?,
+                        config: Default::default(),
+                        pin: None,
+                        running_shares: None,
+                    },
+                    r.get::<_, String>(7)?,
+                    r.get::<_, Option<String>>(8)?,
+                ))
             })?
-            .collect::<rusqlite::Result<Vec<_>>>()?)
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.into_iter()
+            .map(|(mut environment, config, pin)| {
+                environment.config = serde_json::from_str(&config).context("invalid saved VM configuration")?;
+                environment.pin = pin.map(|pin| serde_json::from_str(&pin)).transpose().context("invalid saved nixpkgs pin")?;
+                Ok(environment)
+            })
+            .collect()
     }
     pub fn environment(&self, id: &str) -> Result<Environment> {
         self.environments()?
@@ -469,6 +525,23 @@ impl Store {
                 row.get::<_, Option<String>>(14)?,
             ))
         })?;
+        let mut terminals = std::collections::HashMap::new();
+        {
+            let mut query = db.prepare("SELECT session_id,environment_id,cwd,state,exit_status,conversation,activity FROM terminal_sessions")?;
+            for row in query.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, demodex_protocol::TerminalSession {
+                    environment_id: r.get(1)?,
+                    cwd: r.get(2)?,
+                    state: r.get(3)?,
+                    exit_status: r.get(4)?,
+                    conversation: r.get(5)?,
+                    activity: r.get(6)?,
+                }))
+            })? {
+                let (id, terminal) = row?;
+                terminals.insert(id, terminal);
+            }
+        }
         rows.map(|row| {
             let (
                 id,
@@ -497,7 +570,6 @@ impl Store {
                     .map(serde_json::from_str)
                     .transpose()?
                     .unwrap_or(Value::Null),
-                id,
                 name,
                 endpoint,
                 thread_id,
@@ -510,9 +582,90 @@ impl Store {
                     .map(serde_json::from_str)
                     .transpose()?,
                 presentation: serde_json::from_str(&presentation)?,
+                terminal: terminals.remove(&id),
+                id,
             })
         })
         .collect()
+    }
+
+    pub fn create_terminal_session(&self, name: &str, environment_id: &str, cwd: &str) -> Result<Session> {
+        let session = self.create(name, crate::terminal::ENDPOINT, &[], None)?;
+        self.lock()?.execute(
+            "INSERT INTO terminal_sessions(session_id,environment_id,cwd,state) VALUES(?1,?2,?3,'missing')",
+            params![session.id, environment_id, cwd],
+        )?;
+        self.get(&session.id)
+    }
+
+    /// Non-archived terminal sessions running in a VM.
+    pub fn active_terminal_sessions(&self, environment_id: &str) -> Result<i64> {
+        Ok(self.lock()?.query_row(
+            "SELECT COUNT(*) FROM terminal_sessions WHERE environment_id=?1 AND session_id NOT IN (SELECT session_id FROM session_archive)",
+            [environment_id],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Group terminal sessions by VM and working directory in the session list.
+    pub fn set_terminal_presentation(&self, id: &str, environment_id: &str, cwd: &str) -> Result<()> {
+        let mut presentation = self.get(id)?.presentation;
+        presentation.context = Some(demodex_protocol::UserVisibleContext { environment_id: format!("vm-{environment_id}"), path: cwd.into() });
+        presentation.icon = "⬢".into();
+        self.lock()?.execute(
+            "UPDATE session_presentation SET value=?2 WHERE session_id=?1",
+            params![id, serde_json::to_string(&presentation)?],
+        )?;
+        Ok(())
+    }
+
+    /// Returns whether anything changed.
+    pub fn terminal_state(&self, id: &str, state: &str, exit_status: Option<i32>) -> Result<bool> {
+        Ok(self.lock()?.execute(
+            "UPDATE terminal_sessions SET state=?2,exit_status=?3,activity=CASE WHEN ?2='running' THEN activity END WHERE session_id=?1 AND (state IS NOT ?2 OR exit_status IS NOT ?3)",
+            params![id, state, exit_status],
+        )? > 0)
+    }
+
+    /// A new agy conversation starts now; forget the previous association.
+    pub fn terminal_started(&self, id: &str) -> Result<()> {
+        self.lock()?.execute(
+            "UPDATE terminal_sessions SET started_at=strftime('%Y-%m-%d %H:%M:%S','now'), conversation=NULL WHERE session_id=?1",
+            [id],
+        )?;
+        Ok(())
+    }
+
+    /// Terminal sessions in a VM with their last new-conversation start time.
+    pub fn terminal_sessions(&self, environment_id: &str) -> Result<Vec<(String, demodex_protocol::TerminalSession, Option<String>)>> {
+        let started: std::collections::HashMap<String, Option<String>> = {
+            let db = self.lock()?;
+            let mut query = db.prepare("SELECT session_id, started_at FROM terminal_sessions WHERE environment_id=?1")?;
+            query.query_map([environment_id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?
+        };
+        Ok(self
+            .list()?
+            .into_iter()
+            .filter(|s| !s.archived)
+            .filter_map(|s| {
+                let terminal = s.terminal.filter(|t| t.environment_id == environment_id)?;
+                Some((s.id.clone(), terminal, started.get(&s.id).cloned().flatten()))
+            })
+            .collect())
+    }
+
+    pub fn terminal_activity(&self, id: &str, activity: Option<&str>) -> Result<bool> {
+        Ok(self.lock()?.execute(
+            "UPDATE terminal_sessions SET activity=?2 WHERE session_id=?1 AND activity IS NOT ?2",
+            params![id, activity],
+        )? > 0)
+    }
+
+    pub fn terminal_conversation(&self, id: &str, conversation: &str) -> Result<bool> {
+        Ok(self.lock()?.execute(
+            "UPDATE terminal_sessions SET conversation=?2 WHERE session_id=?1 AND conversation IS NOT ?2",
+            params![id, conversation],
+        )? > 0)
     }
 
     pub fn context_usage(&self, id: &str, usage: &Value) -> Result<()> {
@@ -1039,6 +1192,16 @@ impl crate::store::Store {
         serde_json::from_value(self.prompt_record("default_sandbox")?)
             .context("Invalid saved default sandbox")
     }
+    pub(crate) fn default_models(&self) -> Result<demodex_protocol::DefaultModels> {
+        let record = self.prompt_record("default_models")?;
+        if record.is_null() { return Ok(Default::default()); }
+        serde_json::from_value(record).context("Invalid saved default models")
+    }
+
+    pub(crate) fn set_default_models(&self, settings: &demodex_protocol::DefaultModels) -> Result<()> {
+        self.put_prompt_record("default_models", &serde_json::to_value(settings)?)
+    }
+
     pub(crate) fn set_default_sandbox(&self, sandbox: Option<Sandbox>) -> Result<()> {
         self.put_prompt_record("default_sandbox", &serde_json::to_value(sandbox)?)
     }

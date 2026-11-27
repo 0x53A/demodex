@@ -39,12 +39,23 @@ pub fn affects_transcript(method: &str) -> bool {
         "item/commandExecution/outputDelta" | "item/plan/delta")
 }
 
+/// A `demodex.speak` call. Shown as its own highlighted item, never folded into
+/// an activity group, so the spoken text stays visible and replayable.
+pub fn is_speech(item: &Value) -> bool {
+    text(item,"type") == "dynamicToolCall" && text(item,"namespace") == "demodex" && text(item,"tool") == "speak"
+}
+
+/// Demodex's separate spoken-reply system note attached to a user message.
+pub fn is_speech_note(part: &Value) -> bool {
+    part["type"] == "text" && text(part,"text").starts_with("<demodex-speech ")
+}
+
 pub fn is_activity(item: &Value) -> bool {
-    matches!(text(item,"type"), "reasoning" | "commandExecution" | "fileChange" | "webSearch" | "mcpToolCall" | "dynamicToolCall" | "collabAgentToolCall" | "subAgentActivity" | "imageView" | "imageGeneration" | "sleep")
+    !is_speech(item) && matches!(text(item,"type"), "reasoning" | "commandExecution" | "fileChange" | "webSearch" | "mcpToolCall" | "dynamicToolCall" | "collabAgentToolCall" | "subAgentActivity" | "imageView" | "imageGeneration" | "sleep")
 }
 
 fn steering_text(item: &Value) -> String {
-    item["content"].as_array().map(|content| content.iter().filter(|part| part["type"] == "text").map(|part| text(part,"text")).collect::<Vec<_>>().join("\n")).unwrap_or_default()
+    item["content"].as_array().map(|content| content.iter().filter(|part| part["type"] == "text" && !is_speech_note(part)).map(|part| text(part,"text")).collect::<Vec<_>>().join("\n")).unwrap_or_default()
 }
 
 impl Transcript {
@@ -806,5 +817,17 @@ mod search_tests {
         for q in ["mixed case", "%_", "nested user", "compiler error"] { assert!(search_text(&item,q)); }
         for q in ["hidden-id", "hidden-client", "hidden-process", "hidden-call", "hidden-item", "hidden-time", "agentmessage", "absent"] { assert!(!search_text(&item,q)); }
         assert!(!crate::Operation::SearchConversation {id:"s".into(),query:"needle".into(),older:None}.is_mutation());
+    }
+
+    #[test]
+    fn speech_calls_stand_alone_and_notes_do_not_affect_steering() {
+        let speak = json!({"id":"s","type":"dynamicToolCall","namespace":"demodex","tool":"speak","arguments":{"text":"Hi"}});
+        let other = json!({"id":"o","type":"dynamicToolCall","namespace":"demodex","tool":"notify"});
+        assert!(super::is_speech(&speak) && !super::is_activity(&speak));
+        assert!(!super::is_speech(&other) && super::is_activity(&other));
+        let note = json!({"type":"text","text":"<demodex-speech state=\"enabled\">x</demodex-speech>"});
+        assert!(super::is_speech_note(&note));
+        let item = json!({"content":[{"type":"text","text":"Hello"}, note]});
+        assert_eq!(super::steering_text(&item), "Hello");
     }
 }

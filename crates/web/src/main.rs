@@ -1,4 +1,8 @@
 mod voice;
+mod terminal;
+mod vm_config;
+mod speech;
+mod default_models;
 mod claude_account;
 mod bug_reports;
 mod app;

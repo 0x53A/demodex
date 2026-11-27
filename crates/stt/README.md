@@ -1,8 +1,14 @@
 # Private speech worker
 
-Rust service using transcribe-cpp's Cohere implementation. It keeps a locally
-provisioned GGUF model resident, receives bounded 16 kHz mono PCM on a Unix socket,
+Rust service using transcribe-cpp's Cohere implementation. It loads a locally
+provisioned GGUF model, receives bounded 16 kHz mono PCM on a Unix socket,
 and returns final text. No audio/transcript files or network listeners.
+
+The model is loaded at startup (configuration errors fail fast) and unloaded after
+`--idle-unload-secs` (default 900; 0 keeps it resident) without recordings, freeing
+GPU memory. A new recording starts reloading immediately after Start, while audio is
+still streaming; Finish waits for the load. The unload check only runs while no
+recording or inference holds the slot.
 
 ```
 nix-shell crates/stt/shell.nix

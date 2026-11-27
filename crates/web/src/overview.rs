@@ -40,6 +40,10 @@ pub struct Folder {
 }
 
 pub fn locations(session: &Value) -> Vec<(String, String, bool)> {
+    let terminal = &session["terminal"];
+    if terminal.is_object() {
+        return vec![(format!("vm-{}", text(terminal, "environment_id")), text(terminal, "cwd").into(), true)];
+    }
     let context = &session["presentation"]["context"];
     let environment = text(context, "environment_id");
     let targets = array(&session["targets"]);
@@ -159,17 +163,36 @@ fn session_view(
     let handle = if reorder_mode {html!{<crate::reorder::Handle id={id.clone()} name={title(session).to_owned()} {peers} {disabled} onrun={run.clone()}/>}}else{Html::default()};
     let run = run.clone();
     let select = select.clone();
-    let status = text(session, "status");
+    let terminal = &session["terminal"];
+    let terminal_state = terminal.is_object().then(|| match (text(terminal, "state"), text(terminal, "activity")) {
+        ("running", "working") => "agy working",
+        ("running", "idle") => "agy idle",
+        ("running", _) => "agy running",
+        ("exited", _) => "agy exited",
+        ("missing", _) => "not running",
+        ("stopped", _) => "stopped",
+        _ => "VM not running",
+    });
+    let status = terminal_state.unwrap_or(text(session, "status"));
+    let executors = if terminal.is_object() {
+        environment_label(&format!("vm-{}", text(terminal, "environment_id")), environments)
+    } else if array(&session["targets"]).is_empty() {
+        "No executors".into()
+    } else {
+        array(&session["targets"]).iter().map(|target|environment_label(text(target,"id"),environments)).collect::<Vec<_>>().join(" · ")
+    };
+    let status_style = match terminal_state { Some("agy working") => "working", Some("agy running" | "agy idle") => "idle", Some(_) => "disconnected", None => status_class(status) };
     html! {<li class="tree-agent" key={id.clone()} data-session-id={id.clone()}><button class={classes!("session",chosen.then_some("chosen"))} aria-current={chosen.then_some("page")} onclick={Callback::from(move |_|select.emit(id.clone()))}>
-        <strong class={classes!("session-title",status_class(status))}>{title(session)}</strong>
+        <strong class={classes!("session-title",status_style)}>{title(session)}</strong>
         <small class="agent-identity"><span class="agent-icon" aria-hidden="true">{text(&session["presentation"],"icon")}</span>{identity(session)}</small>
-        <small class="session-state"><span class={classes!("agent-status",status_class(status))}>{status}</span>{crate::usage::cache_indicator(session,false)}
-        {" · "}<span class="session-executors">{if array(&session["targets"]).is_empty(){"No executors".into()}else{array(&session["targets"]).iter().map(|target|environment_label(text(target,"id"),environments)).collect::<Vec<_>>().join(" · ")}}</span></small>
-        {crate::usage::context(session,false)}
+        <small class="session-state"><span class={classes!("agent-status",status_style)}>{status}</span>{if terminal.is_object(){Html::default()}else{crate::usage::cache_indicator(session,false)}}
+        {" · "}<span class="session-executors">{executors}</span></small>
+        {if terminal.is_object(){Html::default()}else{crate::usage::context(session,false)}}
         <span class="session-activity-slots"><span>
         {if session["goal"].is_object(){html!{<small class="goal-indicator" title={text(&session["goal"],"objective").to_owned()}>{format!("Goal · {}",text(&session["goal"],"status"))}</small>}}else{Html::default()}}
         </span><span>
         {match session["background_count"].as_u64(){
+            _ if terminal.is_object()=>Html::default(),
             Some(0)=>Html::default(),
             Some(n)=>html!{<small class="background-count">{format!("{n} background terminal{} running",if n==1{""}else{"s"})}</small>},
             None=>html!{<small class="muted background-unknown">{"Background terminals unknown"}</small>},

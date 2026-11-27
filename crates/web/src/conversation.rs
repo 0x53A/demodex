@@ -145,6 +145,13 @@ fn notification_delivery(delivery: &Value) -> String {
     else { "Notification saved here".into() }
 }
 
+/// Compact marker for Demodex's spoken-reply system note on a user message.
+fn speech_note(item: &Value) -> Html {
+    let Some(note) = array(&item["content"]).into_iter().find(|c| crate::transcript::is_speech_note(c)) else { return Html::default() };
+    let on = text(&note,"text").starts_with("<demodex-speech state=\"enabled\"");
+    html!{<small class="speech-note" title={text(&note,"text").to_owned()}>{if on {"Spoken replies requested"} else {"Spoken replies turned off"}}</small>}
+}
+
 fn raw_details(item: &Value) -> Html {
     html! {<details><summary>{"Details"}</summary><pre>{serde_json::to_string_pretty(item).unwrap_or_default()}</pre></details>}
 }
@@ -161,8 +168,9 @@ fn message_item(props: &ItemProps) -> Html {
         kind,
         "agentMessage" | "userMessage" | "plan" | "demodexPlan" | "demodexError" | "demodexNotification"
     );
-    html! {<article class={(kind=="userMessage").then_some("user")} data-item-id={text(item,"id").to_owned()}>
-        <div class="item-kind">{label(kind)}{if show_status{html!{<span class={classes!("item-status",failed.then_some("failed"))}>{status(item)}</span>}}else{Html::default()}}{crate::timestamps::view(item)}
+    let speech = crate::transcript::is_speech(item);
+    html! {<article class={classes!((kind=="userMessage").then_some("user"), speech.then_some("speech"))} data-item-id={text(item,"id").to_owned()}>
+        <div class="item-kind">{if speech {"Spoken reply"} else {label(kind)}}{if show_status{html!{<span class={classes!("item-status",failed.then_some("failed"))}>{status(item)}</span>}}else{Html::default()}}{crate::timestamps::view(item)}
         {if kind == "imageView" && !text(item,"path").is_empty() {
             html!{<crate::ui::IconButton label="View image" title="View image" onclick={open_image}>{"◉"}</crate::ui::IconButton>}
         } else {Html::default()}}</div>
@@ -178,8 +186,9 @@ fn message_item(props: &ItemProps) -> Html {
             _=>Html::default(),
         }}
         {match kind {
+            _ if crate::transcript::is_speech(item)=>html!{<crate::speech::SpeechItem item={props.item.clone()}/>},
             "agentMessage" | "plan"=>html!{<><crate::rich_messages::Message buttons=true source={text(item,"text").to_owned()} item_id={text(item,"id").to_owned()} file_revision={item["_demodexFilesRevision"].as_u64().unwrap_or_default()}/><crate::music::MessageScores text={text(item,"text").to_owned()}/></>},
-            "userMessage"=>html!{<crate::rich_messages::Message source={array(&item["content"]).iter().map(|c|match text(c,"type") {"image"=>"[Attached image]", "localImage"=>text(c,"path"), _=>text(c,"text")}).collect::<Vec<_>>().join("\n")}/>},
+            "userMessage"=>html!{<><crate::rich_messages::Message source={array(&item["content"]).iter().filter(|c|!crate::transcript::is_speech_note(c)).map(|c|match text(c,"type") {"image"=>"[Attached image]", "localImage"=>text(c,"path"), _=>text(c,"text")}).collect::<Vec<_>>().join("\n")}/>{speech_note(item)}</>},
             "reasoning"=>html!{<><pre>{array(&item["summary"]).iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n\n")}</pre>{if !array(&item["content"]).is_empty(){html!{<details><summary>{"Reasoning details"}</summary><pre>{array(&item["content"]).iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n\n")}</pre></details>}}else{Html::default()}}</>},
             "commandExecution"=>html!{<><pre class="tool-heading"><code>{text(item,"command")}</code></pre><small class="muted">{text(item,"cwd")}</small>{command_output(text(item,"aggregatedOutput"))}</>},
             "fileChange"=>html!{<ul class="tool-paths">{for array(&item["changes"]).iter().map(|change|html!{<li><code>{text(change,"path")}</code>{" · "}{text(&change["kind"],"type")}<details><summary>{"Diff"}</summary>{crate::diff::view(text(change,"diff"))}</details></li>})}</ul>},

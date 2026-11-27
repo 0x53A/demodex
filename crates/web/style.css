@@ -97,27 +97,27 @@ input.session-uuid{font:11px ui-monospace,monospace;padding:10px 7px;letter-spac
 .modal-heading h2{font-size:18px;margin:0}.modal-heading button{flex:none}
 .modal-body{min-height:0;overflow-y:auto;overscroll-behavior:contain;padding:16px;scrollbar-gutter:stable;overflow-wrap:anywhere}
 .modal-body .session-controls{border:0;padding:0}.modal-body .session-controls>h2{display:none}
-.session-inbox{flex:0 1 auto;min-height:0;max-height:28dvh;overflow-y:auto;overscroll-behavior:contain;border-top:1px solid #4c5248}
+.session-inbox{border-top:1px solid #4c5248}
 .session-inbox:empty{display:none}.session-inbox .approval,.session-inbox .message-queue{margin:8px 0;padding:12px}
 .session-inbox .approval h2{margin-top:0}.session-inbox textarea{min-height:64px}
 .session-inbox .approval{border-color:#805033;border-left:3px solid #ff792f;background:#1c1e1a;padding:12px;overflow-wrap:anywhere}
 .approval-heading{display:flex;align-items:baseline;justify-content:space-between;flex-wrap:wrap;gap:6px 16px;margin-bottom:10px}
 .approval-heading h2{margin:0;font-size:15px}.approval-status{font:12px/1.5 ui-monospace,monospace;color:#ffb079}
 .approval-reason{margin:8px 0;font-size:14px;white-space:pre-wrap}
-.approval-command{background:#101210;border:1px solid #3b403a;padding:10px;max-height:160px;overflow:auto;tab-size:4}
+.approval-command{background:#101210;border:1px solid #3b403a;padding:10px;tab-size:4}
 .approval-context{display:grid;grid-template-columns:auto minmax(0,1fr);gap:4px 12px;margin:10px 0;font-size:12px}
 .approval-context:empty{display:none}.approval-context dt{color:#a3aa9e}.approval-context dd{margin:0;min-width:0}.approval-context code{white-space:pre-wrap}
-.approval-permissions h3{font-size:13px;margin:10px 0 4px}.approval-permissions pre{max-height:160px;overflow:auto}
+.approval-permissions h3{font-size:13px;margin:10px 0 4px}
 .approval-actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}
 .approval .approval-actions button{margin:0;min-height:44px;flex:1 0 auto;font-size:13px;padding:8px 12px}
 .approval-actions .approval-cancel{color:#f69a91}.approval button:focus-visible,.approval summary:focus-visible{outline:2px solid #ff792f;outline-offset:2px}
-.approval-details{margin-top:10px;padding:8px 0 0;border-top:1px solid #3b403a;font-size:12px}.approval-details p{margin:8px 0}.approval-details pre{max-height:240px;overflow:auto}
+.approval-details{margin-top:10px;padding:8px 0 0;border-top:1px solid #3b403a;font-size:12px}.approval-details p{margin:8px 0}
 .approval label{margin:12px 0}.approval form>button{min-height:44px}
 @media(max-width:420px){.approval-context{grid-template-columns:minmax(0,1fr);gap:3px}.approval-context dd{margin-bottom:5px}}
 .session-heading-text h1,.session-heading-text p{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .session-heading-text h1{display:block}.session-heading-text .agent-icon{display:inline}
 @media(max-width:700px){.session-modal{width:calc(100vw - 16px);max-width:calc(100vw - 16px);height:calc(100dvh - 16px);max-height:calc(100dvh - 16px)}.modal-body{padding:12px}.session-heading-text p{display:none}}
-@media(max-height:600px){header{flex-basis:44px;height:44px}.session-heading{padding-bottom:6px}.session-heading-text h1{font-size:16px}.session-heading-text p,.thread-reference,.composer-shortcut{display:none}.composer{padding-top:6px;padding-bottom:6px}.composer textarea{height:52px}.session-inbox{max-height:22dvh}}
+@media(max-height:600px){header{flex-basis:44px;height:44px}.session-heading{padding-bottom:6px}.session-heading-text h1{font-size:16px}.session-heading-text p,.thread-reference,.composer-shortcut{display:none}.composer{padding-top:6px;padding-bottom:6px}.composer textarea{height:52px}}
 
 /* Target editing lives in the independently scrolling controls dialog. */
 .target-picker, .target-registry { margin-block: 1rem; }
@@ -717,10 +717,6 @@ aside,
 .app-notice[aria-label="Codex takeover"],
 .global-error,
 .modal-body,
-.session-inbox,
-.approval-command,
-.approval-permissions pre,
-.approval-details pre,
 .weekly-details,
 .chat-main > .error,
 .picker-results,
@@ -770,3 +766,65 @@ textarea,
  .usage-overview>.server-settings-toggle{margin-left:auto}
 }
 .quota-row meter{transform:scaleX(-1)}
+/* Spoken replies: highlighted speak calls, never folded into activity groups. */
+.composer-enter-sends, .composer-speech { display:flex; align-items:center; gap:6px; margin:0; min-height:34px; font-size:12px; white-space:nowrap; }
+.composer-speech input { margin:0; flex:none; width:20px; height:20px; }
+@media(max-width:700px) { .composer-speech { min-height:42px; } }
+article.speech { border-left:3px solid #ff792f; background:#1e1a15; }
+article.speech .item-kind { color:#ffb079; }
+.speech-text { margin:0 0 10px; padding:6px 0 6px 12px; border-left:1px solid #6b4a30; font-size:15px; line-height:1.6; white-space:pre-wrap; overflow-wrap:anywhere; }
+.speech-actions { display:flex; align-items:center; flex-wrap:wrap; gap:8px; }
+.speech-actions button { min-height:34px; padding:6px 12px; }
+/* Compact rectangular audio player: toggle, seek bar, elapsed/total time. */
+.speech-player { display:flex; align-items:center; gap:10px; max-width:520px; padding:4px; border:1px solid #6b4a30; background:#15120e; }
+.speech-player.playing { border-color:#ff792f; }
+.speech-toggle { flex:none; width:38px; min-height:34px; padding:0; border-radius:0; font:14px/1 monospace; letter-spacing:-2px; background:#ff792f; color:#15120e; border:none; }
+.speech-toggle:disabled { background:#4a3a2c; color:#9b8a78; }
+.speech-seek { flex:1; min-width:60px; height:20px; margin:0; background:transparent; -webkit-appearance:none; appearance:none; cursor:pointer; }
+.speech-seek:disabled { cursor:default; }
+.speech-seek::-webkit-slider-runnable-track { height:6px; border-radius:0; background:linear-gradient(to right,#ff792f var(--speech-progress,0%),#3a2f25 var(--speech-progress,0%)); }
+.speech-seek::-moz-range-track { height:6px; border-radius:0; background:linear-gradient(to right,#ff792f var(--speech-progress,0%),#3a2f25 var(--speech-progress,0%)); }
+.speech-seek::-webkit-slider-thumb { -webkit-appearance:none; width:6px; height:16px; margin-top:-5px; border:none; border-radius:0; background:#ffb079; }
+.speech-seek::-moz-range-thumb { width:6px; height:16px; border:none; border-radius:0; background:#ffb079; }
+.speech-seek:disabled::-webkit-slider-thumb { background:#6b4a30; }
+.speech-seek:disabled::-moz-range-thumb { background:#6b4a30; }
+.speech-time { flex:none; min-width:84px; text-align:right; font:12px monospace; color:#ffb079; font-variant-numeric:tabular-nums; }
+@media(max-width:700px) { .speech-toggle { width:44px; min-height:42px; } }
+.speech-note { display:block; margin-top:6px; font:11px monospace; letter-spacing:1px; color:#ffb079; }
+/* Per-provider default models in Server Settings. */
+.default-models { margin-top:16px; border-top:1px solid #3b403a; padding-top:8px; }
+.default-model-row { display:grid; grid-template-columns:minmax(0,2fr) minmax(0,1fr) minmax(0,1fr); gap:8px; align-items:end; }
+.default-model-row label { margin:8px 0; }
+@media(max-width:700px) { .default-model-row { grid-template-columns:1fr; } }
+.default-model-note { border-left:3px solid #ff792f; padding-left:8px; }
+
+/* Terminal sessions: the CLI's own screen, drawn as text. Phosphor green on black,
+   rectangular, with the usual signal-orange focus. */
+.terminal{--terminal-bg:#0b0d0b;--terminal-fg:#b9e3b0;flex:1;min-height:0;display:flex;flex-direction:column;gap:6px;padding:8px 0 max(8px,env(safe-area-inset-bottom))}
+.terminal-screen{position:relative;flex:1;min-height:0;overflow:hidden;background:var(--terminal-bg);color:var(--terminal-fg);border:1px solid #3b403a;padding:4px;font-family:ui-monospace,"Berkeley Mono",monospace;line-height:1.25;white-space:pre;touch-action:pinch-zoom;overscroll-behavior:contain;cursor:text}
+.terminal-screen.focused,.terminal-screen:focus-visible{outline:none;border-color:#ff792f}
+.terminal-row{height:1.25em;overflow:hidden}
+.terminal-row .b{font-weight:700}.terminal-row .d{opacity:.6}.terminal-row .i{font-style:italic}.terminal-row .u{text-decoration:underline}
+.terminal-probe{position:absolute;visibility:hidden;white-space:pre;line-height:1.25}
+.terminal-overlay{position:absolute;inset:auto 0 0 0;display:flex;align-items:center;gap:12px;padding:8px 12px;background:#1d201c;border-top:1px solid #ff792f;color:#ffbf93;font:13px monospace;white-space:normal}
+.terminal-keys{flex:none;display:flex;flex-wrap:wrap;gap:4px}
+.terminal-keys button{min-height:36px;min-width:42px;padding:4px 8px;font:13px ui-monospace,monospace}
+.terminal-font{margin-left:auto;display:flex;gap:4px}
+.terminal-composer{flex:none;display:flex;gap:6px}
+.terminal-composer input{flex:1;min-width:0;padding:8px 10px;font-family:ui-monospace,monospace}
+.terminal-links{flex:none;padding:4px 0}
+.terminal-link{display:flex;align-items:center;gap:6px;padding:4px 0}
+.terminal-link code{flex:1;min-width:0;overflow-wrap:anywhere}
+.terminal-link button{min-height:32px;padding:4px 10px}
+.terminal-footer{flex:none;display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.terminal-footer button{min-height:32px;padding:4px 10px;font-size:12px}
+.terminal-status{flex:none;display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:6px 0;font:12px monospace;color:#a3aa9e}
+.terminal-status.active span:first-child{color:#91b88b}
+.terminal-status button{min-height:32px;padding:4px 10px}
+.session-kind{margin:0 0 12px}
+.vm-config label{margin:10px 0}
+.vm-config textarea{min-height:52px;font-family:ui-monospace,monospace}
+.vm-config-card summary{font-size:13px}
+@media(max-width:700px){.terminal-keys button{min-width:38px;padding:4px 6px}.terminal{gap:4px}}
+.terminal-session-settings{margin-left:auto;padding:0}
+.terminal-session-settings[open]{flex-basis:100%}

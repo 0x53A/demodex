@@ -108,7 +108,7 @@ fn creation_field(key: &str) -> bool {
 
 fn setup_field(kind: &str, key: &str) -> bool {
     match kind {
-        "vm" => matches!(key, "environment_name" | "memory" | "cpus" | "internet"),
+        "vm" => matches!(key, "environment_name" | "memory" | "cpus" | "internet" | "vm_config"),
         "container" => key.starts_with("container_"),
         "ssh" => key.starts_with("new_ssh"),
         "session-ssh" => key.starts_with("ssh_"),

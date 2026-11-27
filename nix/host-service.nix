@@ -31,6 +31,11 @@ in {
       default = null;
       description = "JSON file configuring the private STT SSH destination, socket and helper program.";
     };
+    ttsConfig = lib.mkOption {
+      type = lib.types.nullOr lib.types.path;
+      default = null;
+      description = "JSON file configuring the TTS speech endpoint (Unix socket, optionally remote via an ssh object, model, voice, max_characters).";
+    };
     codexHome = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
       default = null;
@@ -43,11 +48,12 @@ in {
       wantedBy = [ "multi-user.target" ];
       wants = [ "network-online.target" ];
       after = [ "network-online.target" "tailscaled.service" ];
-      path = [ cfg.codex pkgs.bash pkgs.coreutils pkgs.git pkgs.nix pkgs.openssh pkgs.docker pkgs.podman ];
+      # qemu, virtiofsd and harmonia serve VMs (folder shares, host store cache).
+      path = [ cfg.codex pkgs.bash pkgs.coreutils pkgs.git pkgs.nix pkgs.openssh pkgs.docker pkgs.podman pkgs.qemu pkgs.virtiofsd pkgs.harmonia ];
       environment = {
         HOME = config.users.users.${cfg.user}.home;
         SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
-        PATH = lib.mkForce "${lib.makeBinPath [ cfg.codex pkgs.bash pkgs.coreutils pkgs.git pkgs.nix pkgs.openssh pkgs.docker pkgs.podman ]}:/run/wrappers/bin:/run/current-system/sw/bin";
+        PATH = lib.mkForce "${lib.makeBinPath [ cfg.codex pkgs.bash pkgs.coreutils pkgs.git pkgs.nix pkgs.openssh pkgs.docker pkgs.podman pkgs.qemu pkgs.virtiofsd pkgs.harmonia ]}:/run/wrappers/bin:/run/current-system/sw/bin";
       };
       serviceConfig = {
         User = cfg.user;
@@ -60,6 +66,7 @@ in {
           "--host-workspace" "${cfg.directory}/workspace"
         ] ++ lib.optionals (cfg.codexHome != null) [ "--codex-home" cfg.codexHome ]
           ++ lib.optionals (cfg.sttConfig != null) [ "--stt-config" (toString cfg.sttConfig) ]
+          ++ lib.optionals (cfg.ttsConfig != null) [ "--tts-config" (toString cfg.ttsConfig) ]
           ++ lib.optionals cfg.apiOnly [ "--api-only" ]
           ++ lib.concatMap (user: [ "--tailscale-user" user ]) cfg.tailscaleUsers
           ++ lib.concatMap (origin: [ "--allowed-origin" origin ]) cfg.allowedOrigins);

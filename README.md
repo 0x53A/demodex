@@ -47,6 +47,12 @@ The webui is a PWA and can be pinned to the home screen on mobile devices. It wi
 
 Install and configure both codex and tailscale. Ask your agent to scan the repository for malicious code (important!) and to set it up on your system. :)
 
+### VMs and Antigravity CLI sessions
+
+VMs can declare extra nixpkgs packages (built on the host from the VM's own nixpkgs pin, by default the host's), read-only access to the host's Nix store as a binary cache, virtiofs folder shares and an auto-unlocked keyring. The daemon then needs `qemu`, `virtiofsd` and `harmonia` on its PATH (the NixOS module adds them).
+
+A VM with the *Antigravity CLI* preset (and Internet access) can host Antigravity CLI sessions: Demodex starts `agy` in a tmux session inside the VM and shows its terminal in the web UI. You drive it yourself; Demodex never sends input on its own, in line with Google's terms for consumer Antigravity accounts. Sign in once per VM through the CLI's SSH login flow (open the listed link, paste the code); the login is shared by all sessions in that VM.
+
 ## Development and Contribution
 
 It works for me, my next planned steps are probably improving the multi-executor workflow and adding tools to copy files and folders between executors.

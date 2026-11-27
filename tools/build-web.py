@@ -5,10 +5,47 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import shutil
+import tempfile
+import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
+# Published by the Apteronotus repository's Pages workflow (github.com/0x53A/apteronotus).
+APTERONOTUS_PAGES = "https://0x53a.github.io/apteronotus/pkg/"
+MAX_DOWNLOAD = 64 * 1024 * 1024
+
+
+def fetch(url):
+    with urllib.request.urlopen(urllib.request.Request(url, headers={"Cache-Control": "no-cache"}), timeout=60) as response:
+        data = response.read(MAX_DOWNLOAD + 1)
+    if len(data) > MAX_DOWNLOAD:
+        raise ValueError(f"{url} exceeds {MAX_DOWNLOAD} bytes")
+    return data
+
+
+def download_apteronotus(base, package):
+    """Fetch a published wasm-pack web/pkg into `package`; reject anything unexpected."""
+    if not base.startswith("https://"):
+        raise ValueError("--apteronotus-url must be an https URL")
+    base = base.rstrip("/") + "/"
+    script = fetch(base + "apteronotus_app.js")
+    wasm = fetch(base + "apteronotus_app_bg.wasm")
+    if not wasm.startswith(b"\0asm"):
+        raise ValueError("Downloaded Apteronotus wasm has no WebAssembly header")
+    text = script.decode("utf-8")
+    if "apteronotus_app_bg.wasm" not in text:
+        raise ValueError("Downloaded Apteronotus script is not the wasm-pack loader")
+    # wasm-bindgen inline JS lives under snippets/ and is imported by relative path.
+    snippets = sorted(set(re.findall(r"""from\s+['"]\./(snippets/[A-Za-z0-9_./-]+\.js)['"]""", text)))
+    if any(".." in path.split("/") for path in snippets):
+        raise ValueError("Unsafe Apteronotus snippet path")
+    (package / "apteronotus_app.js").write_bytes(script)
+    (package / "apteronotus_app_bg.wasm").write_bytes(wasm)
+    for path in snippets:
+        (package / path).parent.mkdir(parents=True, exist_ok=True)
+        (package / path).write_bytes(fetch(base + path))
 
 
 def bundle_apteronotus(directory, package):
@@ -30,6 +67,7 @@ def bundle_apteronotus(directory, package):
     (directory / "apteronotus.json").write_text(json.dumps({
         "module": "./" + (destination / "apteronotus_app.js").relative_to(directory).as_posix()
     }))
+    print("Apteronotus bundle:", destination.name)
 
 
 def seal_release(directory):
@@ -52,7 +90,10 @@ if __name__ == "__main__":
     parser.add_argument("--public-url", default="/", help="Absolute site path, e.g. /demodex/")
     parser.add_argument("--standalone", action="store_true", help="Start without assuming a same-origin daemon")
     parser.add_argument("--dist", type=Path, default=ROOT / "web/.rust-dist")
-    parser.add_argument("--apteronotus-pkg", type=Path, help="Bundle the built Apteronotus web/pkg player")
+    player = parser.add_mutually_exclusive_group()
+    player.add_argument("--apteronotus-pkg", type=Path, help="Bundle a locally built Apteronotus web/pkg player")
+    player.add_argument("--apteronotus-url", nargs="?", const=APTERONOTUS_PAGES, metavar="URL",
+                        help=f"Download and bundle the published player (default {APTERONOTUS_PAGES})")
     args = parser.parse_args()
     if not args.public_url.startswith("/") or args.public_url.startswith("//") or any(c in args.public_url for c in "?#"):
         parser.error("--public-url must be an absolute site path")
@@ -66,4 +107,8 @@ if __name__ == "__main__":
                    cwd=ROOT, env=env, check=True)
     if args.apteronotus_pkg:
         bundle_apteronotus(args.dist.resolve(), args.apteronotus_pkg.resolve())
+    elif args.apteronotus_url:
+        with tempfile.TemporaryDirectory(prefix="apteronotus-pkg-") as package:
+            download_apteronotus(args.apteronotus_url, Path(package))
+            bundle_apteronotus(args.dist.resolve(), Path(package))
     print("PWA release:", seal_release(args.dist.resolve()))

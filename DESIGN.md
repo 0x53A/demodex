@@ -259,6 +259,8 @@ notices and failed/interrupted turns appear in the transcript. Session errors
 remain visible outside controls; connection loss explicitly leaves activity
 unconfirmed. Raw details remain expandable for unfamiliar item types. These
 indicators report Codex events, never infer success from silence or elapsed time.
+Pending requests and queued messages appear at the end of the transcript and
+scroll with it; the composer remains fixed below.
 
 ## Usage indicators
 
@@ -750,6 +752,34 @@ row. The picker accepts general files up to 32 MiB; supported images up to 32 Mi
 retain inline previews. Other files insert escaped filename links at the saved
 selection, preserving edits made while uploading. Uploading never submits a turn.
 
+## Spoken replies
+
+When the daemon has TTS configured, the composer's secondary row offers a Speak
+replies checkbox for the selected session. It is per browser tab (sessionStorage),
+never synced: enabling registers this connection as a listener and unlocks audio
+inside the gesture. "on elsewhere" shows when another viewer enabled it. Threads
+started before the speak tool existed show it disabled with an explanatory title.
+User messages sent with the note show a small "Spoken replies requested/turned off"
+marker; the note text itself is hidden from the message and queued list.
+
+Speak calls render as a highlighted "Spoken reply" article (orange left rule)
+outside activity groups: the spoken text as a quote, a compact rectangular player
+(one play/pause toggle tracking the shared audio element, an orange seek bar and a
+monospace m:ss / m:ss readout; total time comes from the recorded duration until
+the clip loads) and any error.
+Only the tab that enabled speech auto-plays, only for live completions in the
+foreground session while visible; each clip once. Any viewer can play manually.
+Switching sessions or unchecking stops playback.
+
+## New session default models
+
+Server settings → New session defaults has a Default models editor: one model,
+effort (and Codex service tier) row per provider plus a Preferred provider select,
+saved explicitly. New Session preselects the preferred provider's default unless
+its reported quota is exhausted and the other provider's is not; a muted note
+explains the choice. Missing usage counts as available. Any manual model/effort/
+tier change in the dialog wins until it is reopened.
+
 ## Plugin selection
 
 Server settings lists dynamically discovered installed plugins under Default plugins.
@@ -771,3 +801,9 @@ Image viewed activities place a compact View image icon beside their status. Ope
 reads the image through the existing bounded file preview when exactly one recorded
 executor is available; multiple matches require an explicit choice. Missing historical
 metadata stays visible as unavailable. The path remains selectable below the heading.
+- Terminal sessions show the CLI's own screen in a rectangular, phosphor-green
+  panel; the daemon state (running/exited/not running) stays as text above it with
+  explicit Resume / New conversation actions. A key bar (Esc, Tab, ⇧Tab, arrows,
+  Enter, ^C, ^D) and a one-line composer (Insert / Send) make it usable without
+  a hardware keyboard; nothing is ever sent automatically. Links on screen are
+  listed for explicit Copy/Open only.

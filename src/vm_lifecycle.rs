@@ -103,7 +103,7 @@ mod tests {
         });
         let root = tempfile::tempdir()?;
         let store = Store::open(&root.path().join("db"))?;
-        let vm = store.environment_create("live",512,1,false)?;
+        let vm = store.environment_create("live", 512, 1, false, &Default::default(), None)?;
         let session = store.create("live",&endpoint,&[],None)?;
         let manager = Manager::new(store);
         manager.connect(&session.id).await?;
@@ -131,7 +131,7 @@ mod tests {
     async fn deletion_requires_detach_and_preserves_other_targets_and_history() -> Result<()> {
         let root = tempfile::tempdir()?;
         let store = Store::open(&root.path().join("db"))?;
-        let vm = store.environment_create("test", 512, 1, false)?;
+        let vm = store.environment_create("test", 512, 1, false, &Default::default(), None)?;
         let session = store.create("conversation", "ws://localhost:1", &[], None)?;
         store.bind_environment(&session.id, &vm.id)?;
         let selection = vec![Selection { id:format!("vm-{}", vm.id),cwd:"/workspace".into() },Selection {id:"host".into(),cwd:"/other".into()}];
@@ -169,7 +169,7 @@ mod tests {
     async fn staged_only_attachment_blocks_delete_and_running_vm_is_rejected() -> Result<()> {
         let root = tempfile::tempdir()?;
         let store = Store::open(&root.path().join("db"))?;
-        let vm = store.environment_create("test",512,1,false)?;
+        let vm = store.environment_create("test", 512, 1, false, &Default::default(), None)?;
         let session = store.create("staged", "ws://localhost:1", &[], None)?;
         store.ensure_target_selection(&session.id)?;
         store.stage_target_selection(&session.id, &[Selection {id:format!("vm-{}",vm.id),cwd:"/workspace".into()}],
@@ -193,7 +193,7 @@ mod tests {
         let outside = tempfile::tempdir()?;
         std::fs::write(outside.path().join("keep"),"keep")?;
         let store = Store::open(&root.path().join("db"))?;
-        let vm = store.environment_create("test",512,1,false)?;
+        let vm = store.environment_create("test", 512, 1, false, &Default::default(), None)?;
         std::fs::create_dir(root.path().join("environments"))?;
         std::os::unix::fs::symlink(outside.path(),root.path().join("environments").join(&vm.id))?;
         let manager = Manager::new(store);

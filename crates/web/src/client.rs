@@ -239,4 +239,23 @@ impl Client {
             .context("Voice connection interrupted; recording will not be replayed")?
             .map_err(anyhow::Error::msg)
     }
+    pub async fn terminal(&self, command: demodex_protocol::TerminalCommand) -> Result<()> {
+        self.api.ask(|reply| Api::Terminal { command, reply }, Some(Duration::from_secs(30))).await
+            .context("Connection interrupted; terminal input is not replayed")?
+            .map_err(anyhow::Error::msg)
+    }
+    /// An actor receiving terminal output; the caller stops it when the view closes.
+    pub async fn terminal_sink(tx: mpsc::UnboundedSender<demodex_protocol::TerminalOutput>) -> Result<ActorRef<demodex_protocol::TerminalOutput>> {
+        let (sink, _) = FnActor::<demodex_protocol::TerminalOutput>::start_fn(async move |mut ctx| {
+            while let Some(output) = ctx.rx.recv().await {
+                if tx.send(output).is_err() { break; }
+            }
+        }).await?;
+        Ok(sink)
+    }
+    pub async fn speech_listener(&self, session: String, enabled: bool) -> Result<()> {
+        self.api.ask(|reply| Api::SpeechListener { session, enabled, reply }, Some(Duration::from_secs(15))).await
+            .context("Connection interrupted while changing spoken replies")?
+            .map_err(anyhow::Error::msg)
+    }
 }

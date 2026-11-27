@@ -8,6 +8,7 @@ in {
     binary = lib.mkOption { type = lib.types.path; description = "Built demodex-stt executable (checkout release path)."; };
     model = lib.mkOption { type = lib.types.path; description = "Locally provisioned Cohere GGUF model; never downloaded by the service."; };
     backend = lib.mkOption { type = lib.types.enum [ "cpu" "vulkan" "rocm" ]; default = "vulkan"; };
+    idleUnloadSecs = lib.mkOption { type = lib.types.ints.unsigned; default = 900; description = "Unload the model after this many idle seconds, freeing GPU memory; 0 keeps it resident."; };
   };
   config = lib.mkIf cfg.enable {
     # Stable SSH command path; retain the user's checkout deployment convention.
@@ -24,7 +25,7 @@ in {
       serviceConfig = {
         User = cfg.user;
         SupplementaryGroups = [ "render" "video" ];
-        ExecStart = lib.escapeShellArgs [ (toString cfg.binary) "serve" "--socket" "/run/demodex-stt/stt.sock" "--model" (toString cfg.model) "--backend" cfg.backend ];
+        ExecStart = lib.escapeShellArgs [ (toString cfg.binary) "serve" "--socket" "/run/demodex-stt/stt.sock" "--model" (toString cfg.model) "--backend" cfg.backend "--idle-unload-secs" (toString cfg.idleUnloadSecs) ];
         RuntimeDirectory = "demodex-stt";
         RuntimeDirectoryMode = "0700";
         UMask = "0077";

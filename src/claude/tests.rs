@@ -32,6 +32,13 @@ async fn mock() -> (String, Arc<Mutex<Vec<Value>>>, tokio::task::JoinHandle<()>)
                         seen.lock()
                             .await
                             .push(json!({"path":path,"auth":auth,"body":body}));
+                        if path == "/v1/messages" && body["messages"][0]["content"][0]["text"] == "MOCK_REJECT" {
+                            return Ok(Response::builder()
+                                .status(403)
+                                .header("content-type", "application/json")
+                                .body(Full::new(Bytes::from_static(br#"{"error":{"type":"permission_error","message":"private upstream detail"}}"#)))
+                                .unwrap());
+                        }
                         let (content, kind) = if path == "/v1/oauth/token" {
                             (json!({"access_token":"claude-test-access","refresh_token":"claude-test-refresh","expires_in":3600}).to_string(),"application/json")
                         } else if path == "/v1/models" {
@@ -285,6 +292,19 @@ async fn gateway_routes_and_isolates_credentials() -> Result<()> {
     assert!(response.contains("Mock Claude reply"), "{response}");
     assert!(response.contains("response.completed"));
     assert!(response.contains("\"input_tokens\":20"));
+    let denied = client
+        .post(format!("{}/responses", bridge.url))
+        .header("x-demodex-inference", &bridge.key)
+        .body(json!({"model":"claude-test","input":[{"role":"user","content":"MOCK_REJECT"}]}).to_string())
+        .send()
+        .await?;
+    assert_eq!(denied.status(), 403);
+    let denied: Value = serde_json::from_slice(&denied.bytes().await?)?;
+    assert_eq!(
+        denied["error"]["message"],
+        "Claude denied access to the requested resource (HTTP 403)."
+    );
+
     let before = hits.lock().await.len();
     let rejected = client
         .post(format!("{}/responses", bridge.url))
@@ -293,6 +313,19 @@ async fn gateway_routes_and_isolates_credentials() -> Result<()> {
         .send()
         .await?;
     assert_eq!(rejected.status(), 502);
+    let image = format!("data:image/png;base64,{}", "A".repeat(10 * 1024 * 1024 + 1));
+    let oversized = client
+        .post(format!("{}/responses", bridge.url))
+        .header("x-demodex-inference", &bridge.key)
+        .body(json!({"model":"claude-test","input":[
+            {"type":"function_call_output","call_id":"image","output":[{"type":"input_image","image_url":image}]}
+        ]}).to_string())
+        .send()
+        .await?;
+    assert_eq!(oversized.status(), 400);
+    let oversized: Value = serde_json::from_slice(&oversized.bytes().await?)?;
+    assert!(oversized["error"]["message"].as_str().unwrap().contains("10485761 bytes, above the 10485760-byte limit"));
+
     assert_eq!(hits.lock().await.len(), before);
     let seen = hits.lock().await;
     assert_eq!(
@@ -644,7 +677,7 @@ fn plaintext_agent_schema_preserves_user_properties() -> Result<()> {
 async fn authorization_code_is_not_saved_in_receipts() -> Result<()> {
     let root = tempfile::tempdir()?;
     let service = crate::Service::open(crate::Config {
-        stt: None,
+        stt: None, tts: None,
         data_dir: root.path().join("state"),
         host_workspace: None,
         codex_home: None,

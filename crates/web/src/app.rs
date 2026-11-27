@@ -150,6 +150,7 @@ pub struct App {
     button_cursor: Option<u32>,
     image_ref: NodeRef,
     upload_anchor: Option<(String, String, u32, u32)>,
+    upload_queue: std::collections::VecDeque<web_sys::File>,
     follow: bool,
     update_available: bool,
     updating: bool,
@@ -205,6 +206,10 @@ pub enum Msg {
     NewModel(String),
     ControlField(String, String),
     EnterSends(bool),
+    /// Spoken replies toggled in this tab for one session.
+    Speech(String, bool),
+    SpeechFailed(u64, String, bool, String),
+    SpeechError(String),
     SyncEnterSends,
     CacheClock,
     Field(String, String),
@@ -215,6 +220,8 @@ pub enum Msg {
     InsertButton(String, String),
     ChooseAttachment,
     UploadAttachment(web_sys::File),
+    UploadFiles(Vec<web_sys::File>),
+    NextUpload,
     AttachmentRead(u64, String, String, bool, Result<Vec<u8>, String>),
     AnswerDraft(String, String),
     Send,
@@ -238,6 +245,7 @@ pub enum Msg {
 impl App {
     fn select_conversation(&mut self, id: String) {
         if id != self.saved.selected {
+            crate::speech::stop();
             let previous = std::mem::take(&mut self.transcript);
             if self.history_loaded && !self.saved.selected.is_empty() {
                 self.conversations.insert(self.saved.selected.clone(), previous, self.event_count, self.older.take());
@@ -348,6 +356,31 @@ impl App {
         };
         ok
     }
+    /// Per-tab spoken-reply opt-in. Hidden unless the daemon configures TTS.
+    fn speech_toggle(&self, ctx: &Context<Self>) -> Html {
+        if self.runtime["speech"]["configured"] != true { return Html::default(); }
+        let id = self.saved.selected.clone();
+        let speech = &self.controls["speech"];
+        let on = crate::speech::enabled(&self.saved.host).contains(&id);
+        let supported = speech["tool"] == true;
+        let listeners = speech["listeners"].as_u64().unwrap_or_default();
+        let others = listeners.saturating_sub(on as u64);
+        let title = if !supported {
+            "This thread was started before spoken replies existed; start a new session to use them".to_owned()
+        } else {
+            format!("Ask the agent to also speak short replies; auto-plays in this tab only while visible (limit {} characters){}",
+                self.runtime["speech"]["max_characters"].as_u64().unwrap_or_default(),
+                if others > 0 { format!(" · enabled in {others} other viewer(s)") } else { String::new() })
+        };
+        html!{<label class="checkbox composer-speech" {title}><input type="checkbox" checked={on} disabled={!supported || !self.connected}
+            onchange={ctx.link().callback(move |e: Event| {
+                let enabled = e.target_unchecked_into::<HtmlInputElement>().checked();
+                // Unlock audio inside the gesture so later replies can auto-play.
+                if enabled { crate::speech::unlock(); }
+                Msg::Speech(id.clone(), enabled)
+            })}/>{"Speak replies"}{if others > 0 && !on {html!{<small class="muted">{" · on elsewhere"}</small>}} else {Html::default()}}</label>}
+    }
+
     fn can_send(&self) -> bool {
         self.connected
             && !self.voice_busy
@@ -654,6 +687,7 @@ impl Component for App {
             button_cursor: None,
             image_ref: NodeRef::default(),
             upload_anchor: None,
+            upload_queue: Default::default(),
             follow: true,
             update_available: false,
             updating: false,
@@ -746,6 +780,9 @@ impl Component for App {
             }
             Msg::Share(msg) => self.share_update(ctx, msg),
             Msg::History(route) => {
+                if route.connections || route.host != self.saved.host {
+                    crate::speech::stop();
+                }
                 self.new_target_setup.clear();
                 self.show_server_settings = false;
                 self.voice_busy = false;
@@ -822,8 +859,14 @@ impl Component for App {
                 if !open { self.share.creating = false; }
                 self.show_saved_search = false;
                 self.new_target_setup.clear();
+                let was_open = self.show_new_session;
                 self.show_new_session = open;
                 if open {
+                    // Reopening reevaluates quota-aware defaults; a manual pick
+                    // applies to the dialog in which it was made.
+                    if self.saved.field("new_model_choice") == "manual" && !was_open {
+                        self.saved.fields.remove("new_model_choice");
+                    }
                     self.initialize_new_sandbox();
                     self.saved.fields.remove("thread_id");
                     self.show_controls = false;
@@ -834,6 +877,7 @@ impl Component for App {
                 }
             }
             Msg::Connections => {
+                crate::speech::stop();
                 self.new_target_setup.clear();
                 self.show_controls = false;
                 self.show_background = false;
@@ -889,6 +933,7 @@ impl Component for App {
                     }
                 }
                 if url == self.saved.host {
+                    crate::speech::stop();
                     self.generation += 1;
                 self.voice_busy = false;
                     self.search.reset(String::new());
@@ -975,6 +1020,7 @@ impl Component for App {
                     self.cursor = None;
                     self.login = Value::Null;
                 }
+                crate::speech::stop();
                 self.saved.switch_host(host.clone());
                 self.generation += 1;
                 self.voice_busy = false;
@@ -1049,6 +1095,16 @@ impl Component for App {
                         if self.receipt.is_empty() {
                             self.error.clear();
                         }
+                        // Listener registrations belong to the connection; restore
+                        // this tab's opt-ins on every new connection.
+                        for id in crate::speech::enabled(&self.saved.host) {
+                            let (client, link) = (client.clone(), ctx.link().clone());
+                            wasm_bindgen_futures::spawn_local(async move {
+                                if let Err(error) = crate::speech::listen(client, id.clone(), true).await {
+                                    link.send_message(Msg::SpeechFailed(generation, id, true, error));
+                                }
+                            });
+                        }
                         self.client = Some(client);
                         self.connected = true;
                         storage_set(&self.token_key(), &self.token);
@@ -1081,6 +1137,7 @@ impl Component for App {
                     return false;
                 }
                 if closed {
+                    crate::speech::stop();
                     if self.error.is_empty() {
                         self.error = "Connection to the host was lost. Reconnecting automatically; commands will not be replayed. Check Tailscale and the browser's local-network permissions if it cannot reconnect.".into();
                     }
@@ -1165,10 +1222,16 @@ impl Component for App {
                             // may have captured an older status before awaiting Codex.
                             self.current = current;
                         },
-                        Resource::ClaudeUsage => self.claude_usage = value,
+                        Resource::ClaudeUsage => {
+                            self.claude_usage = value;
+                            if self.show_new_session { self.apply_default_model(); }
+                        },
                         Resource::Runtime => {
                             self.runtime = value;
-                            if self.show_new_session { self.initialize_new_sandbox(); }
+                            if self.show_new_session {
+                                self.initialize_new_sandbox();
+                                self.apply_default_model();
+                            }
                             if !self.runtime["account"].is_null() { self.login = Value::Null; }
                         }
                         Resource::ProjectGit => {
@@ -1215,6 +1278,11 @@ impl Component for App {
                                     self.reads.invalidate(Resource::Events);
                                 } else if !incoming.is_empty() {
                                     self.transcript.append(&incoming);
+                                    if let Some(client) = &self.client
+                                        && crate::speech::enabled(&self.saved.host).contains(&self.saved.selected)
+                                    {
+                                        crate::speech::autoplay(client, &self.saved.selected, &incoming, ctx.link().callback(Msg::SpeechError));
+                                    }
                                     self.event_count += incoming.len();
                                     // Render each page before fetching the next, rather than
                                     // buffering an entire history behind one snapshot.
@@ -1274,6 +1342,28 @@ impl Component for App {
                     value.to_string(),
                 );
             }
+            Msg::Speech(id, enabled) => {
+                if !crate::speech::set_enabled(&self.saved.host, &id, enabled) {
+                    self.error = "Spoken replies could not be saved: browser session storage is unavailable.".into();
+                    return true;
+                }
+                if !enabled { crate::speech::stop(); }
+                if let Some(client) = self.client.clone() {
+                    let (link, generation) = (ctx.link().clone(), self.generation);
+                    wasm_bindgen_futures::spawn_local(async move {
+                        if let Err(error) = crate::speech::listen(client, id.clone(), enabled).await {
+                            link.send_message(Msg::SpeechFailed(generation, id, enabled, error));
+                        }
+                    });
+                }
+            }
+            Msg::SpeechFailed(generation, id, enabled, error) => {
+                if generation != self.generation { return false; }
+                crate::speech::set_enabled(&self.saved.host, &id, !enabled);
+                if enabled && id == self.saved.selected { crate::speech::stop(); }
+                self.error = format!("Spoken replies could not be {}: {error}", if enabled {"enabled"} else {"disabled"});
+            }
+            Msg::SpeechError(error) => self.error = error,
             Msg::EnterSends(enabled) => {
                 self.saved.enter_sends = enabled;
                 self.enter_sends_error = if write_enter_sends(enabled) { String::new() } else { ENTER_SENDS_STORAGE_ERROR.into() };
@@ -1294,6 +1384,7 @@ impl Component for App {
                 }
             }
             Msg::Field(name, value) => {
+                if matches!(name.as_str(), "new_effort" | "new_tier") { self.saved.fields.insert("new_model_choice".into(), "manual".into()); }
                 if name == "session_view"
                     && (self.saved.field("session_view") == "flat") != (value == "flat")
                 {
@@ -1423,6 +1514,7 @@ impl Component for App {
                     Ok(value) => {
                         self.new_models = value;
                         self.new_model_error.clear();
+                        self.apply_default_model();
                     }
                     Err(error) => {
                         self.new_models = Value::Null;
@@ -1431,6 +1523,8 @@ impl Component for App {
                 }
             }
             Msg::NewModel(model) => {
+                self.saved.fields.insert("new_model_choice".into(), "manual".into());
+                self.saved.fields.remove("new_model_note");
                 self.saved.fields.insert("new_model".into(), model.clone());
                 let effort = array(&self.new_models["data"])
                     .iter()
@@ -1468,6 +1562,14 @@ impl Component for App {
                 if let Some(input) = self.image_ref.cast::<HtmlInputElement>() {
                     input.click();
                 }
+            }
+            Msg::UploadFiles(files) => {
+                if !self.connected { self.error = "Connect to the host before attaching a file".into(); return true; }
+                self.upload_queue.extend(files);
+                if !self.busy { ctx.link().send_message(Msg::NextUpload); }
+            }
+            Msg::NextUpload => {
+                if !self.busy { if let Some(file) = self.upload_queue.pop_front() { ctx.link().send_message(Msg::UploadAttachment(file)); } }
             }
             Msg::UploadAttachment(file) => {
                 if self.busy || !self.connected {
@@ -1520,6 +1622,7 @@ impl Component for App {
                     Err(error) => {
                         self.error = error;
                         self.upload_anchor = None;
+                        self.upload_queue.clear();
                     }
                 }
             }
@@ -1670,6 +1773,7 @@ impl Component for App {
                             }
                             Operation::HostSession { .. }
                             | Operation::ExternalSession { .. }
+                            | Operation::CreateTerminalSession { .. }
                             | Operation::EnvironmentSession { .. } if same_dialog => {
                                 ctx.link()
                                     .send_message(Msg::Select(text(&value, "id").into()));
@@ -1757,6 +1861,7 @@ impl Component for App {
                                     _ => insert_attachment_path(&current, path, attachment_name, u32::MAX, u32::MAX),
                                 };
                                 self.saved.drafts.insert(key, draft);
+                                ctx.link().send_message(Msg::NextUpload);
                             }
                             Operation::Archive { id, archived: true }
                                 if id == self.saved.selected =>
@@ -1798,6 +1903,7 @@ impl Component for App {
                     Err(error) => {
                         if matches!(operation, Operation::UploadImage { .. } | Operation::UploadFile { .. }) {
                             self.upload_anchor = None;
+                            self.upload_queue.clear();
                         }
                         self.error = error;
                         self.error_epoch = Some(origin.epoch);
@@ -2115,6 +2221,47 @@ impl Component for App {
 }
 
 impl App {
+    fn terminal_session_view(&self, ctx: &Context<Self>, close: Html) -> Html {
+        let id = self.saved.selected.clone();
+        let terminal = &self.current["terminal"];
+        let state = text(terminal, "state");
+        let vm = self.environments.iter().find(|vm| text(vm, "id") == text(terminal, "environment_id"));
+        let vm_running = vm.is_some_and(|vm| text(vm, "status") == "running");
+        let archived = self.current["archived"] == true;
+        let label = match state {
+            "running" => match text(terminal, "activity") {
+                "working" => "agy working".to_string(),
+                "idle" => "agy idle".to_string(),
+                _ => "agy running".to_string(),
+            },
+            "exited" => format!("agy exited{}", terminal["exit_status"].as_i64().map(|c| format!(" (status {c})")).unwrap_or_default()),
+            "missing" => "not running (no tmux session)".into(),
+            "stopped" => "stopped (archived)".into(),
+            _ => "state unknown".into(),
+        };
+        let restartable = vm_running && !archived && matches!(state, "exited" | "missing");
+        let conversation = terminal["conversation"].as_str().filter(|c| !c.is_empty());
+        html! {<>
+            <div class="session-heading"><button class="back" onclick={ctx.link().callback(|_|Msg::Page(String::new()))}>{"← Sessions"}</button>
+                <div class="session-heading-text"><h1>{crate::overview::title(&self.current)}</h1><span class="agent-name">{"Antigravity CLI"}</span>
+                    <code class="thread-reference" title="VM working directory">{format!("{} · {}", vm.map(|vm| text(vm, "name")).unwrap_or("missing VM"), text(terminal, "cwd"))}</code></div>
+                {close}</div>
+            <div class={classes!("terminal-status", (state=="running" && text(terminal,"activity")=="working").then_some("active"))} role="status">
+                <span>{label}</span>
+                {if !vm_running { html!{<>{" · VM "}{vm.map(|vm| text(vm, "status")).unwrap_or("missing")}{if let Some(vm)=vm {self.button(ctx,"Start VM",Operation::StartEnvironment{id:text(vm,"id").into()})}else{Html::default()}}</>} } else { Html::default() }}
+                {if restartable && conversation.is_some() { self.button(ctx, "Resume", Operation::RestartTerminalSession { id: id.clone(), fresh: false }) } else { Html::default() }}
+                {if restartable { self.button(ctx, "New conversation", Operation::RestartTerminalSession { id: id.clone(), fresh: true }) } else { Html::default() }}
+                {if restartable && conversation.is_none() { html!{<small class="muted">{"Previous conversation unknown; start agy and use /resume."}</small>} } else { Html::default() }}
+                <details class="terminal-session-settings"><summary>{"Session"}</summary>{self.rename_session_view(ctx)}
+                    <p class="muted">{"Archiving ends the agy process. Its files and conversation history stay in the VM."}</p></details>
+            </div>
+            {if vm_running && !archived && matches!(state, "running" | "exited" | "unknown") {
+                if let Some(client) = self.client.clone().filter(|_| self.connected) {
+                    html!{<crate::terminal::Terminal key={format!("terminal:{id}:{}", self.generation)} client={client} session={id.clone()}/>}
+                } else { html!{<p class="muted">{"Reconnect to the server to view the terminal."}</p>} }
+            } else { Html::default() }}
+        </>}
+    }
     fn background_panel(&self, ctx: &Context<Self>) -> Html {
         if !self.show_background {
             return Html::default();
@@ -2202,6 +2349,9 @@ impl App {
         if self.current.is_null() {
             return html! {<><div class="session-heading"><span>{"Loading session…"}</span>{close}</div></>};
         }
+        if self.current["terminal"].is_object() {
+            return self.terminal_session_view(ctx, close);
+        }
         let id = self.saved.selected.clone();
         let status = text(&self.current, "status");
         let reconnect = status == "disconnected" && self.current["archived"] != true;
@@ -2238,19 +2388,22 @@ impl App {
                 <crate::conversation::Conversation key={self.saved.key()} chunks={self.transcript.groups.clone()} {working} {waiting} connected={self.connected}/>
                 </ContextProvider<crate::rich_messages::ButtonContext>>
                 </ContextProvider<crate::links::LinkContext>>
-            </div>
-                {if !self.follow{html!{<button class="jump-latest" onclick={ctx.link().callback(|_|Msg::Latest)}>{"Jump to latest"}</button>}}else{Html::default()}}
-            </div>
             <div class="session-inbox" role="region" aria-label="Requests and queued messages">
                 {if self.targets_pending {html!{<p class="muted" role="status">{if working {"Target changes saved for the next new turn. This turn keeps its current targets; Send still steers it. Image uploads are paused until it finishes."} else {"Target changes saved. Your next message starts a turn with the new selection."}}</p>}}else{Html::default()}}
                 {for self.pending.iter().map(|pending|self.approval(ctx,pending))}
                 {if !self.queued.is_empty() {html!{<section class="message-queue" aria-label="Queued messages"><h2>{format!("Queued messages ({})",self.queued.len())}</h2>
-                    {for self.queued.iter().map(|message|html!{<div class="queued-message"><pre>{array(&message["input"]).iter().map(|part|text(part,"text")).collect::<Vec<_>>().join("\n")}</pre>{{let operation=Operation::CancelQueued{id:id.clone(),queued_id:text(message,"id").into()};html!{<button type="button" aria-label="Cancel queued message" disabled={self.busy||!self.connected} onclick={ctx.link().callback(move |_|Msg::Run(operation.clone()))}>{"Cancel"}</button>}}}</div>})}
+                    {for self.queued.iter().map(|message|html!{<div class="queued-message"><pre>{array(&message["input"]).iter().filter(|part|!crate::transcript::is_speech_note(part)).map(|part|text(part,"text")).collect::<Vec<_>>().join("\n")}</pre>{{let operation=Operation::CancelQueued{id:id.clone(),queued_id:text(message,"id").into()};html!{<button type="button" aria-label="Cancel queued message" disabled={self.busy||!self.connected} onclick={ctx.link().callback(move |_|Msg::Run(operation.clone()))}>{"Cancel"}</button>}}}</div>})}
                     {if self.targets_pending {html!{<p class="muted">{"Send a message to apply the selected execution targets before resuming this queue."}</p>}}else if !working && !waiting {self.button(ctx,"Resume queue",Operation::ResumeQueue{id:id.clone()})}else{Html::default()}}
                 </section>}}else{Html::default()}}
                 {if !self.queue_error.is_empty(){html!{<p class="muted">{format!("Message queue unavailable: {}",self.queue_error)}</p>}}else{Html::default()}}
             </div>
-            <form class="composer" onsubmit={ctx.link().callback(|e:SubmitEvent|{e.prevent_default();Msg::Send})}><ContextProvider<crate::links::LinkContext> context={crate::links::LinkContext { client:self.client.clone(), session:id.clone(), targets:self.current["targets"].clone(), connected:self.connected }}><crate::images::DraftImages source={self.saved.draft()}/></ContextProvider<crate::links::LinkContext>><label class="sr-only" for="prompt">{"Message"}</label><textarea id="prompt" ref={self.prompt_ref.clone()} value={self.saved.draft()} placeholder="Give the agent a task…" aria-describedby="composer-shortcut" enterkeyhint={if enter_sends {"send"} else {"enter"}} onkeydown={ctx.link().batch_callback(move |e:web_sys::KeyboardEvent| {
+            </div>
+                {if !self.follow{html!{<button class="jump-latest" onclick={ctx.link().callback(|_|Msg::Latest)}>{"Jump to latest"}</button>}}else{Html::default()}}
+            </div>
+            <form class="composer" ondragover={Callback::from(|e:web_sys::DragEvent|{ if e.data_transfer().map(|d|d.types().includes(&"Files".into(),0)).unwrap_or(false){e.prevent_default();} })} ondrop={ctx.link().batch_callback(|e:web_sys::DragEvent|{
+                let files=e.data_transfer().and_then(|d|d.files()); let Some(files)=files else {return None}; if files.length()==0 {return None}
+                e.prevent_default(); Some(Msg::UploadFiles((0..files.length()).filter_map(|i|files.get(i)).collect()))
+            })} onsubmit={ctx.link().callback(|e:SubmitEvent|{e.prevent_default();Msg::Send})}><ContextProvider<crate::links::LinkContext> context={crate::links::LinkContext { client:self.client.clone(), session:id.clone(), targets:self.current["targets"].clone(), connected:self.connected }}><crate::images::DraftImages source={self.saved.draft()}/></ContextProvider<crate::links::LinkContext>><label class="sr-only" for="prompt">{"Message"}</label><textarea id="prompt" ref={self.prompt_ref.clone()} value={self.saved.draft()} placeholder="Give the agent a task…" aria-describedby="composer-shortcut" enterkeyhint={if enter_sends {"send"} else {"enter"}} onkeydown={ctx.link().batch_callback(move |e:web_sys::KeyboardEvent| {
                 if e.key()=="Enter" && e.shift_key() != enter_sends && !e.ctrl_key() && !e.alt_key() && !e.meta_key() && !e.is_composing() && e.key_code()!=229 {
                     e.prevent_default();
                     if !e.repeat() { return Some(Msg::Send); }
@@ -2261,9 +2414,9 @@ impl App {
                 let file = e.clipboard_data().and_then(|data|data.files()).and_then(|files|files.get(0));
                 if file.is_some() { e.prevent_default(); }
                 file.map(Msg::UploadAttachment)
-            })}/><input type="file" hidden=true ref={self.image_ref.clone()} aria-label="Upload file" onchange={ctx.link().batch_callback(|e:Event| {
+            })}/><input type="file" multiple=true hidden=true ref={self.image_ref.clone()} aria-label="Upload file" onchange={ctx.link().batch_callback(|e:Event| {
                 let input=e.target_unchecked_into::<HtmlInputElement>();
-                let file=input.files().and_then(|files|files.get(0)); input.set_value(""); file.map(Msg::UploadAttachment)
+                let files:Vec<web_sys::File>=input.files().map(|f|(0..f.length()).filter_map(|i|f.get(i)).collect()).unwrap_or_default(); input.set_value(""); if files.is_empty(){None}else{Some(Msg::UploadFiles(files))}
             })}/><div class="composer-submit"><button type="button" class="attachment-button" aria-label="Attach file" title={if self.busy && self.upload_anchor.is_some(){"Uploading…"}else{"Attach file (up to 32 MiB)"}} disabled={self.busy||!self.connected||(self.targets_pending&&working)} onclick={ctx.link().callback(|_|Msg::ChooseAttachment)}>
                 <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m21 11-8.5 8.5a6 6 0 0 1-8.5-8.5l9-9a4 4 0 0 1 5.7 5.7l-9 9a2 2 0 0 1-2.8-2.8L15 6"/></svg>
                 {if self.busy && self.upload_anchor.is_some(){html!{<span class="sr-only" role="status">{"Uploading…"}</span>}}else{Html::default()}}
@@ -2273,7 +2426,7 @@ impl App {
                         ontext={ctx.link().callback(move |text| Msg::VoiceText(generation, key.clone(), text))}
                         onbusy={ctx.link().callback(move |busy| Msg::VoiceBusy(generation, busy_key.clone(), busy))}/>}
                 }).unwrap_or_default()} else {Html::default()}}
-<button class="primary" title="Send now; during work, steer the current turn" disabled={!self.can_send()}>{"Send"}</button></div><div class="composer-actions"><label class="checkbox composer-enter-sends"><input type="checkbox" checked={enter_sends} onchange={ctx.link().callback(|e:Event|Msg::EnterSends(e.target_unchecked_into::<HtmlInputElement>().checked()))}/>{"Enter sends"}</label><button type="button" title="Start a separate turn after the current turn finishes" disabled={!self.can_send()||!(working||waiting)} onclick={ctx.link().callback(|_|Msg::Queue)}>{"Queue for later"}</button>{if working||waiting{self.button(ctx,"Interrupt",Operation::Interrupt{id:id.clone()})}else{html!{<button type="button" disabled=true>{"Interrupt"}</button>}}}
+<button class="primary" title="Send now; during work, steer the current turn" disabled={!self.can_send()}>{"Send"}</button></div><div class="composer-actions"><label class="checkbox composer-enter-sends"><input type="checkbox" checked={enter_sends} onchange={ctx.link().callback(|e:Event|Msg::EnterSends(e.target_unchecked_into::<HtmlInputElement>().checked()))}/>{"Enter sends"}</label>{self.speech_toggle(ctx)}<button type="button" title="Start a separate turn after the current turn finishes" disabled={!self.can_send()||!(working||waiting)} onclick={ctx.link().callback(|_|Msg::Queue)}>{"Queue for later"}</button>{if working||waiting{self.button(ctx,"Interrupt",Operation::Interrupt{id:id.clone()})}else{html!{<button type="button" disabled=true>{"Interrupt"}</button>}}}
                 {self.composer_model_picker(ctx,working||waiting)}
                 <button type="button" class="controls-toggle" onclick={ctx.link().callback(|_|Msg::Controls(true))}>{"Session controls"}</button>
                 {if self.controls["goal"].is_object(){html!{<button type="button" class="goal-indicator" title={text(&self.controls["goal"],"objective").to_owned()} onclick={ctx.link().callback(|_|Msg::Controls(true))}>{format!("Goal · {}{}",text(&self.controls["goal"],"status"),if self.connected{""}else{" · stale"})}</button>}}else{Html::default()}}
@@ -2563,6 +2716,7 @@ impl App {
                     <option value="danger-full-access" selected={self.runtime["default_sandbox"]=="danger-full-access"}>{"Danger-full-access"}</option>
                 </select>
                 <p class="muted">{"Saves immediately for this server. Preselects the sandbox in New Session; you can override it before creating. Existing and resumed sessions keep their policies."}</p>
+                {if let Some(client)=self.client.clone(){html!{<crate::default_models::DefaultModelsEditor key={format!("default-models:{}:{}",self.saved.host,self.generation)} client={client} saved={self.runtime["default_models"].clone()} disabled={self.busy||!self.connected||self.runtime.is_null()} onrun={ctx.link().callback(Msg::Run)}/>}}else{Html::default()}}
             </crate::ui::Group>
             <crate::runtime_features::RuntimeFeatures runtime={self.runtime.clone()} disabled={self.busy||!self.connected} onrun={ctx.link().callback(Msg::Run)}/>
             <crate::ui::Group class="settings-targets" title="Executors">
@@ -2594,6 +2748,7 @@ impl App {
                             <button type="button" disabled={self.busy || !self.connected || !attached.is_some_and(|n|n>0)} onclick={ctx.link().callback(move |_|Msg::Run(detach.clone()))}>{"Detach executors"}</button>
                             <button type="button" class="danger" disabled={self.busy || !self.connected || status!="stopped" || attached!=Some(0)} onclick={ctx.link().callback(move |_|Msg::Run(delete.clone()))}>{"Delete VM"}</button>
                         </div>
+                        <crate::vm_config::Card key={format!("vm-config:{id}")} environment={env.clone()} disabled={self.busy||!self.connected} onrun={ctx.link().callback(Msg::Run)}/>
                         <p class="muted">{"To delete: stop the VM and detach its executors. Deletion permanently removes its disk; conversations are kept."}</p>
                         {if let Some(error)=env["error"].as_str(){html!{<p class="error">{error}</p>}}else{Html::default()}}
                     </section>}

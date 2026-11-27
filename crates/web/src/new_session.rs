@@ -9,6 +9,28 @@ impl App {
         }
     }
 
+    /// Preselect the server's quota-aware default unless the user picked a
+    /// model in this dialog. Clear an earlier automatic selection when it is no longer available.
+    pub(super) fn apply_default_model(&mut self) {
+        if self.saved.field("new_model_choice") == "manual" || !self.new_models["data"].is_array() { return; }
+        let Ok(settings) = serde_json::from_value::<demodex_protocol::DefaultModels>(self.runtime["default_models"].clone()) else { return };
+        let models = array(&self.new_models["data"]);
+        let codex = crate::default_models::exhausted(&crate::default_models::codex_windows(&self.runtime));
+        let claude = self.claude_usage["connected"] == true && crate::default_models::exhausted(&array(&self.claude_usage["windows"]));
+        let Some((choice, note)) = crate::default_models::choose(&settings, &models, codex, claude) else {
+            if self.saved.fields.remove("new_model_note").is_some() {
+                for field in ["new_model", "new_effort", "new_tier"] {
+                    self.saved.fields.remove(field);
+                }
+            }
+            return;
+        };
+        self.saved.fields.insert("new_model".into(), choice.model);
+        self.saved.fields.insert("new_effort".into(), choice.effort);
+        self.saved.fields.insert("new_tier".into(), choice.service_tier.unwrap_or_default());
+        self.saved.fields.insert("new_model_note".into(), note);
+    }
+
     pub(super) fn new_session_targets(&self) -> Vec<Value> {
         self.saved
             .fields
@@ -20,6 +42,9 @@ impl App {
     pub(super) fn new_session_view(&self, ctx: &Context<Self>) -> Html {
         if !self.show_new_session {
             return Html::default();
+        }
+        if self.saved.field("new_kind") == "terminal" {
+            return self.new_terminal_session_view(ctx);
         }
         let resume = self.saved.field("resume_session") == "true";
         let ssh = self.staged_ssh.is_some();
@@ -96,6 +121,7 @@ impl App {
             }})
         } else { payload.map(|input|Operation::CreateSession{input}) };
         html! {<><crate::modal::Modal title="New Session" compact=true onclose={ctx.link().callback(|_|Msg::NewSession(false))}>
+            {self.session_kind_switch(ctx)}
             {self.modal_error(ctx)}
             {if self.runtime["running"]!=true || self.runtime["account"].is_null(){html!{<p class="muted">{"Start the Codex runtime and sign in from Server Settings before creating a session."}</p>}}else{Html::default()}}
             <crate::ui::Form class="setup new-session-form" onsubmit={ctx.link().callback(move |event:SubmitEvent|{event.prevent_default();operation.clone().map_or_else(Msg::InvalidForm,Msg::Run)})} actions={html!{<button class="primary" type="submit" disabled={self.busy||!self.connected||self.runtime["running"]!=true||self.runtime["account"].is_null()||if resume{text(&self.runtime,"mode")!="host"}else{(!selected_model.is_empty()&&(selected_record.is_none()||selected_effort.is_empty()))||!ready||(unrestricted&&sandbox!="danger-full-access")}}>{if resume{"Resume session"}else{"Create session"}}</button>}}>
@@ -135,6 +161,7 @@ impl App {
                         <option value="" selected={selected_model.is_empty()}>{default_model_label}</option>
                         {for models.iter().map(|model|html!{<option value={text(model,"model").to_owned()} selected={text(model,"model")==selected_model}>{text(model,"displayName")}</option>})}
                     </select></label>
+                    {if !self.saved.field("new_model_note").is_empty() && self.saved.field("new_model_choice") != "manual" {html!{<p class="muted default-model-note" role="status">{self.saved.field("new_model_note")}</p>}}else{Html::default()}}
                     <label>{"Reasoning effort"}<select aria-label="Reasoning effort" disabled={selected_model.is_empty()} value={selected_effort.clone()} onchange={ctx.link().callback(|e:Event|Msg::Field("new_effort".into(),e.target_unchecked_into::<HtmlSelectElement>().value()))}>
                         {if selected_model.is_empty(){html!{<option value="">{default_effort_label}</option>}}else{Html::default()}}
                         {for selected_record.into_iter().flat_map(|model|array(&model["supportedReasoningEfforts"])).map(|effort|{let value=text(&effort,"reasoningEffort");html!{<option value={value.to_owned()} selected={value==selected_effort}>{value}</option>}})}
@@ -220,14 +247,69 @@ impl App {
             known_hosts_file:nonempty(self.saved.field("new_ssh_known_hosts")),
         }
     }
+    fn session_kind_switch(&self, ctx: &Context<Self>) -> Html {
+        let terminal = self.saved.field("new_kind") == "terminal";
+        html! {<div class="session-view-switch session-kind" role="group" aria-label="Session kind">
+            <button type="button" aria-pressed={(!terminal).to_string()} onclick={ctx.link().callback(|_|Msg::Field("new_kind".into(),String::new()))}>{"Codex / Claude"}</button>
+            <button type="button" aria-pressed={terminal.to_string()} onclick={ctx.link().callback(|_|Msg::Field("new_kind".into(),"terminal".into()))}>{"Antigravity CLI"}</button>
+        </div>}
+    }
+
+    /// An Antigravity CLI in a tmux session of a running VM. The VM is its only executor.
+    fn new_terminal_session_view(&self, ctx: &Context<Self>) -> Html {
+        let vms: Vec<&Value> = self.environments.iter().collect();
+        let chosen = {
+            let field = self.saved.field("new_terminal_vm");
+            if vms.iter().any(|vm| text(vm, "id") == field) { field } else { vms.iter().find(|vm| text(vm, "status") == "running").or(vms.first()).map(|vm| text(vm, "id").to_owned()).unwrap_or_default() }
+        };
+        let vm = vms.iter().find(|vm| text(vm, "id") == chosen);
+        let has_agy = vm.is_some_and(|vm| array(&vm["config"]["packages"]).iter().any(|p| p == "antigravity-cli"));
+        let running = vm.is_some_and(|vm| text(vm, "status") == "running");
+        let cwd = {
+            let field = self.saved.field("new_terminal_cwd");
+            if field.is_empty() { vm.and_then(|vm| array(&vm["config"]["shares"]).first().map(|s| text(s, "guest").to_owned())).unwrap_or_else(|| "/home/worker".into()) } else { field }
+        };
+        let name = self.saved.field("new_session_name");
+        let operation = Operation::CreateTerminalSession { input: demodex_protocol::NewTerminalSession {
+            name: if name.trim().is_empty() { "Antigravity".into() } else { name },
+            environment_id: chosen.clone(),
+            cwd: cwd.clone(),
+        }};
+        html! {<crate::modal::Modal title="New Session" compact=true onclose={ctx.link().callback(|_|Msg::NewSession(false))}>
+            {self.session_kind_switch(ctx)}
+            {self.modal_error(ctx)}
+            <crate::ui::Form class="setup new-session-form" onsubmit={ctx.link().callback(move |e:SubmitEvent|{e.prevent_default();Msg::Run(operation.clone())})}
+                actions={html!{<button class="primary" type="submit" disabled={self.busy||!self.connected||!running||!has_agy}>{"Start Antigravity CLI"}</button>}}>
+                <fieldset disabled={self.busy||!self.connected}>
+                <crate::ui::Group title="Session">{self.field(ctx,"new_session_name","Session name (optional)","Antigravity")}</crate::ui::Group>
+                <crate::ui::Group title="Virtual machine">
+                    {if vms.is_empty() { html!{<p class="muted">{"Create a VM with the Antigravity CLI preset and Internet access in Server settings first."}</p>} } else { html!{
+                        <label>{"VM"}<select onchange={ctx.link().callback(|e:Event|Msg::Field("new_terminal_vm".into(),e.target_unchecked_into::<HtmlSelectElement>().value()))}>
+                            {for vms.iter().map(|vm| html!{<option value={text(vm,"id").to_owned()} selected={text(vm,"id")==chosen}>{format!("{} · {}",text(vm,"name"),text(vm,"status"))}</option>})}
+                        </select></label>
+                    }}}
+                    {if vm.is_some() && !has_agy { html!{<p class="error">{"This VM's packages do not include antigravity-cli. Add the Antigravity CLI preset in its configuration and restart it."}</p>} } else { Html::default() }}
+                    {if vm.is_some() && !running { html!{<p class="muted">{"The VM must be running."}{self.button(ctx,"Start VM",Operation::StartEnvironment{id:chosen.clone()})}</p>} } else { Html::default() }}
+                    <label>{"Working directory in the VM"}<input type="text" value={cwd} spellcheck="false" autocapitalize="off" oninput={ctx.link().callback(|e|Msg::Field("new_terminal_cwd".into(),input(e)))}/></label>
+                </crate::ui::Group>
+                <p class="muted">{"Demodex shows the CLI's own terminal. It never types into it for you; everything sent is what you type or tap."}</p>
+                </fieldset>
+            </crate::ui::Form>
+        </crate::modal::Modal>}
+    }
+
+    fn vm_config_draft(&self) -> demodex_protocol::EnvironmentConfig {
+        serde_json::from_str(&self.saved.field("vm_config")).unwrap_or_default()
+    }
     pub(super) fn create_vm_form(&self, ctx: &Context<Self>) -> Html {
         let payload = demodex_protocol::NewEnvironment {
             name: self.saved.field("environment_name"),
             memory_mib: self.saved.field("memory").parse::<u32>().unwrap_or(4096),
             cpus: self.saved.field("cpus").parse::<u16>().unwrap_or(2),
             internet: self.saved.field("internet") == "true",
+            config: self.vm_config_draft(),
         };
-        html! {<crate::ui::Form class="setup" onsubmit={ctx.link().callback(move |e:SubmitEvent|{e.prevent_default();Msg::Run(Operation::CreateEnvironment{input:payload.clone()})})} actions={html!{<button class="primary" disabled={self.busy||!self.connected}>{"Create and start"}</button>}}><crate::ui::Group title="Environment">{self.field(ctx,"environment_name","Environment name","Scratch workspace")}</crate::ui::Group><crate::ui::Group title="Resources"><div class="resource-fields"><label>{"Memory (MiB)"}<crate::ui::Input kind="number" min="512" max="65536" step="1" placeholder="4096" value={self.saved.field("memory")} oninput={ctx.link().callback(|e|Msg::Field("memory".into(),input(e)))} aria_label="Memory (MiB)" rule={crate::ui::Rule::Text}/></label><label>{"CPUs"}<crate::ui::Input kind="number" min="1" max="32" step="1" placeholder="2" value={self.saved.field("cpus")} oninput={ctx.link().callback(|e|Msg::Field("cpus".into(),input(e)))} aria_label="CPUs" rule={crate::ui::Rule::Text}/></label></div><label class="checkbox"><input type="checkbox" checked={self.saved.field("internet")=="true"} onchange={ctx.link().callback(|e:Event|Msg::Field("internet".into(),e.target_unchecked_into::<HtmlInputElement>().checked().to_string()))}/>{"Internet and LAN access"}</label></crate::ui::Group></crate::ui::Form>}
+        html! {<crate::ui::Form class="setup" onsubmit={ctx.link().callback(move |e:SubmitEvent|{e.prevent_default();Msg::Run(Operation::CreateEnvironment{input:payload.clone()})})} actions={html!{<button class="primary" disabled={self.busy||!self.connected}>{"Create and start"}</button>}}><crate::ui::Group title="Environment">{self.field(ctx,"environment_name","Environment name","Scratch workspace")}</crate::ui::Group><crate::ui::Group title="Resources"><div class="resource-fields"><label>{"Memory (MiB)"}<crate::ui::Input kind="number" min="512" max="65536" step="1" placeholder="4096" value={self.saved.field("memory")} oninput={ctx.link().callback(|e|Msg::Field("memory".into(),input(e)))} aria_label="Memory (MiB)" rule={crate::ui::Rule::Text}/></label><label>{"CPUs"}<crate::ui::Input kind="number" min="1" max="32" step="1" placeholder="2" value={self.saved.field("cpus")} oninput={ctx.link().callback(|e|Msg::Field("cpus".into(),input(e)))} aria_label="CPUs" rule={crate::ui::Rule::Text}/></label></div><label class="checkbox"><input type="checkbox" checked={self.saved.field("internet")=="true"} onchange={ctx.link().callback(|e:Event|Msg::Field("internet".into(),e.target_unchecked_into::<HtmlInputElement>().checked().to_string()))}/>{"Internet and LAN access"}</label></crate::ui::Group><crate::ui::Group title="Configuration">{if self.vm_config_draft().packages.iter().any(|p|p=="antigravity-cli") && self.saved.field("internet")!="true" {html!{<p class="error">{"The Antigravity CLI needs Internet access; enable it above."}</p>}}else{Html::default()}}<crate::vm_config::Editor config={self.vm_config_draft()} disabled={self.busy||!self.connected} onchange={ctx.link().callback(|config:demodex_protocol::EnvironmentConfig|Msg::Field("vm_config".into(),serde_json::to_string(&config).unwrap_or_default()))}/></crate::ui::Group></crate::ui::Form>}
     }
     pub(super) fn rename_session_view(&self, ctx: &Context<Self>) -> Html {
         let id = self.saved.selected.clone();

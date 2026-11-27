@@ -5,6 +5,23 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 
+const MAX_IMAGE_BASE64_BYTES: usize = 10 * 1024 * 1024;
+
+#[derive(Debug)]
+pub(super) struct ImageTooLarge(usize);
+
+impl std::fmt::Display for ImageTooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Claude cannot process an image in this conversation. Its encoded size is {} bytes, above the {}-byte limit. Use a smaller image in a conversation without the oversized image.",
+            self.0, MAX_IMAGE_BASE64_BYTES
+        )
+    }
+}
+
+impl std::error::Error for ImageTooLarge {}
+
 #[derive(Clone)]
 pub(super) struct Tool {
     pub name: String,
@@ -113,6 +130,9 @@ fn blocks(content: &Value) -> Result<Vec<Value>> {
                     ),
                     "Unsupported image format"
                 );
+                if data.len() > MAX_IMAGE_BASE64_BYTES {
+                    return Err(ImageTooLarge(data.len()).into());
+                }
                 out.push(json!({"type":"image","source":{"type":"base64","media_type":mime,"data":data}}));
             }
             other => bail!("Unsupported Claude content block: {other:?}"),

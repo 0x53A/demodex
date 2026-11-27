@@ -20,8 +20,29 @@ impl crate::Service {
     }
 }
 
+/// Operations that drive a Codex thread. Terminal sessions have none; their only
+/// input path is the user's own terminal view.
+fn codex_session(operation: &Operation) -> Option<&str> {
+    use Operation::*;
+    match operation {
+        Connect { id } | Takeover { id, .. } | Sandbox { id, .. } | Models { id } | Model { id, .. }
+        | SetSubagentLimit { id, .. } | SetContextWindow { id, .. } | Goal { id, .. } | Prompt { id, .. }
+        | QueuePrompt { id, .. } | CancelQueued { id, .. } | ResumeQueue { id } | StopBackground { id, .. }
+        | UploadFile { id, .. } | UploadImage { id, .. } | Interrupt { id } | Answer { id, .. }
+        | SelectTargets { id, .. } | ChangeTargets { id, .. } | ApplySessionPromptSettings { id, .. }
+        | RegisterSessionSshTarget { id, .. } | BindMessageFileHost { id, .. } | RefreshMessageFile { id, .. } => Some(id),
+        PluginSettings { id: Some(id) } | SavePluginSettings { id: Some(id), .. } => Some(id),
+        _ => None,
+    }
+}
+
 pub(crate) async fn dispatch(app: &App, operation: Operation) -> Result<Response> {
     use Operation::*;
+    if let Some(id) = codex_session(&operation)
+        && app.manager.store.get(id).is_ok_and(|session| session.terminal.is_some())
+    {
+        anyhow::bail!("Terminal sessions accept input only through their terminal view");
+    }
     let value = match operation {
         BugReports { before } => return Ok(Response::BugReports(crate::bug_reports::list(&app.manager.store, before)?)),
         PushSettings { device_id } => crate::notifications::settings(&app.manager.store, &device_id)?,
@@ -76,6 +97,12 @@ pub(crate) async fn dispatch(app: &App, operation: Operation) -> Result<Response
             app.manager.store.set_default_sandbox(sandbox)?;
             json!({"ok":true})
         }
+        SetDefaultModels { settings } => {
+            validate_default_models(&app.orchestrator.context_model_catalog(None).await?, &settings)?;
+            app.manager.store.set_default_models(&settings)?;
+            app.manager.changed();
+            json!({"ok":true})
+        }
         RestartRuntime => app.orchestrator.restart_runtime().await?,
         RestartClaudeRuntime => app.orchestrator.restart_claude_runtime().await?,
         Login => runtime_login(app).await?,
@@ -112,7 +139,20 @@ pub(crate) async fn dispatch(app: &App, operation: Operation) -> Result<Response
             app.manager.store.rename(&id, &name)?;
             json!({"ok":true})
         }
-        Archive { id, archived } => archive(app, id, ArchiveChoice { archived }).await?,
+        Archive { id, archived } => {
+            let terminal = app.manager.store.get(&id)?.terminal.is_some();
+            if archived && terminal {
+                crate::terminal::stop(app, &id).await?;
+            }
+            let result = archive(app, id.clone(), ArchiveChoice { archived }).await?;
+            if !archived && terminal {
+                // Restoring does not start agy; the next poll reports the real state.
+                app.manager.store.terminal_state(&id, "missing", None)?;
+            }
+            result
+        }
+        CreateTerminalSession { input } => return Ok(Response::Session(crate::terminal::create(app, input).await?)),
+        RestartTerminalSession { id, fresh } => crate::terminal::restart(app, &id, fresh).await?,
         Sandbox { id, input } => change_sandbox(app, id, input).await?,
         Models { id } => models(app, id).await?,
         Model { id, input } => change_model(app, id, input).await?,
@@ -141,6 +181,7 @@ pub(crate) async fn dispatch(app: &App, operation: Operation) -> Result<Response
             json!({"path":app.orchestrator.upload_file(&id, &bytes, &name, false).await?})
         }
         ReadUploadedImage { id, path } => crate::message_files::read_uploaded_image(&app.manager, &id, &path).await?,
+        ReadSpeechClip { id, clip } => app.manager.speech.read(&app.manager.store, &id, &clip).await?,
         UploadImage { id, bytes } => {
             json!({"path":app.orchestrator.upload_image(&id, &bytes).await?})
         }
@@ -183,6 +224,9 @@ pub(crate) async fn dispatch(app: &App, operation: Operation) -> Result<Response
             return Ok(Response::Environment(environment_create(app, input).await?));
         }
         StartEnvironment { id } => environment_start(app, id).await?,
+        UpdateEnvironment { id, config, refresh_pin } => {
+            return Ok(Response::Environment(app.orchestrator.configure(&id, &config, refresh_pin).await?));
+        }
         StopEnvironment { id } => environment_stop(app, id).await?,
         DetachEnvironmentExecutors { id } => {
             app.orchestrator.detach_environment_executors(&id).await?;
@@ -320,7 +364,7 @@ mod tests {
     async fn conversation_search_reads_saved_history_without_runtime() -> Result<()> {
         let root = tempfile::tempdir()?;
         let service = crate::Service::open(crate::Config {
-            stt: None,
+            stt: None, tts: None,
             data_dir: root.path().join("state"), host_workspace: None,
             codex_home: None, vm_image: None,
         })?;
@@ -349,7 +393,7 @@ mod tests {
         let root = tempfile::tempdir()?;
         let open = || {
             crate::Service::open(crate::Config {
-            stt: None,
+            stt: None, tts: None,
                 data_dir: root.path().join("state"),
                 host_workspace: None,
                 codex_home: None,
@@ -441,6 +485,7 @@ async fn detail(app: &App, id: String) -> Result<SessionDetail> {
     controls["prompts"]=app.orchestrator.session_prompt_view(&id)?;
     controls["subagent_limit"]=app.manager.store.prompt_record(&format!("subagent-limit/{id}"))?;
     controls["context_window"]=app.manager.store.prompt_record(&format!("context/{id}"))?;
+    controls["speech"]=app.manager.speech.session_view(&app.manager.store, &id)?;
     controls["takeover"]=app.orchestrator.takeover_view(&session).await;
     let background = app.manager.background_snapshot(&id).await;
     Ok(SessionDetail {
@@ -519,14 +564,16 @@ async fn runtime_status(app: &App) -> Result<Value> {
     use futures_util::StreamExt;
     let mut status = app.orchestrator.runtime_status().await?;
     status["voice"] = json!({"configured":app.voice.configured()});
+    status["speech"] = app.manager.speech.status();
     status["bug_reports"] = crate::bug_reports::summary(&app.manager.store)?;
     status["default_sandbox"] = json!(app.manager.store.default_sandbox()?);
+    status["default_models"] = json!(app.manager.store.default_models()?);
     let (revision,prompts)=app.manager.store.prompt_settings()?;
     status["prompt_defaults"]=json!({"revision":revision,"include_project":prompts.include_project});
     let sessions = app.manager.store.list()?;
     let managed = app.orchestrator.restart_session_ids().await.unwrap_or_default();
     let mut counts = serde_json::Map::new();
-    let reads = futures_util::stream::iter(sessions.clone().into_iter().filter(|s| !s.archived).map(|session| async move {
+    let reads = futures_util::stream::iter(sessions.clone().into_iter().filter(|s| !s.archived && s.terminal.is_none()).map(|session| async move {
         let (snapshot, controls, queue) = tokio::join!(app.manager.background_snapshot(&session.id), app.manager.control_snapshot(&session.id), app.manager.queued(&session.id));
         let controls = controls.unwrap_or_else(|error|json!({"goal":null,"goalError":error.to_string()}));
         let count = snapshot["data"].as_array().map(Vec::len);
@@ -586,13 +633,15 @@ async fn host_session(app: &App, input: HostSession) -> Result<store::Session> {
         .await
 }
 async fn environments(app: &App) -> Result<Vec<store::Environment>> {
-    app.manager.store.environments()
+    let mut environments = app.manager.store.environments()?;
+    for environment in &mut environments {
+        environment.running_shares = app.orchestrator.running_shares(&environment.id).await;
+    }
+    Ok(environments)
 }
 
 async fn environment_create(app: &App, input: NewEnvironment) -> Result<store::Environment> {
-    let environment =
-        app.orchestrator
-            .create(&input.name, input.memory_mib, input.cpus, input.internet)?;
+    let environment = app.orchestrator.create(&input).await?;
     app.orchestrator.start(&environment.id).await?;
     app.manager.store.environment(&environment.id)
 }
@@ -621,4 +670,49 @@ struct Answer {
 async fn answer(app: &App, id: String, input: Answer) -> Result<Value> {
     app.manager.answer(&id, &input.key, input.result).await?;
     Ok(json!({"ok":true}))
+}
+
+/// Defaults must name a catalogue model of the matching provider with a
+/// supported effort and tier. Saved values are only preselections.
+fn validate_default_models(catalog: &Value, settings: &demodex_protocol::DefaultModels) -> Result<()> {
+    let rows = catalog["data"].as_array().context("Missing model catalogue")?;
+    for (provider, choice, claude) in [("Codex", &settings.codex, false), ("Claude", &settings.claude, true)] {
+        let Some(choice) = choice else { continue };
+        ensure!(choice.model.starts_with("claude-") == claude, "{provider} default must be a {provider} model");
+        let model = rows.iter().find(|r| r["model"] == choice.model.as_str())
+            .with_context(|| format!("{provider} default model {} is not available{}", choice.model, if claude { "; connect the Claude account first" } else { "" }))?;
+        ensure!(model["supportedReasoningEfforts"].as_array().is_some_and(|e| e.iter().any(|e| e["reasoningEffort"] == choice.effort.as_str())),
+            "{provider} default effort {} is not supported by {}", choice.effort, choice.model);
+        if let Some(tier) = &choice.service_tier {
+            ensure!(!claude, "Claude defaults do not support service tiers");
+            ensure!(model["serviceTiers"].as_array().is_some_and(|t| t.iter().any(|t| t["id"] == tier.as_str())), "Service tier {tier} is not offered by {}", choice.model);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod default_model_tests {
+    use super::*;
+    use demodex_protocol::{DefaultModels, ModelChoice, ModelProvider};
+    fn choice(model: &str, effort: &str, tier: Option<&str>) -> Option<ModelChoice> {
+        Some(ModelChoice { model: model.into(), effort: effort.into(), service_tier: tier.map(str::to_owned) })
+    }
+    #[test]
+    fn defaults_require_matching_provider_effort_and_tier() {
+        let catalog = json!({"data":[
+            {"model":"gpt-5","supportedReasoningEfforts":[{"reasoningEffort":"high"}],"serviceTiers":[{"id":"fast"}]},
+            {"model":"claude-opus","supportedReasoningEfforts":[{"reasoningEffort":"medium"}],"serviceTiers":[]}]});
+        let ok = DefaultModels { codex: choice("gpt-5","high",Some("fast")), claude: choice("claude-opus","medium",None), preferred: ModelProvider::Claude };
+        validate_default_models(&catalog, &ok).unwrap();
+        validate_default_models(&catalog, &DefaultModels::default()).unwrap();
+        for bad in [
+            DefaultModels { codex: choice("claude-opus","medium",None), ..Default::default() },
+            DefaultModels { claude: choice("gpt-5","high",None), ..Default::default() },
+            DefaultModels { codex: choice("gpt-5","low",None), ..Default::default() },
+            DefaultModels { codex: choice("gpt-5","high",Some("slow")), ..Default::default() },
+            DefaultModels { claude: choice("claude-sonnet","medium",None), ..Default::default() },
+        ] { assert!(validate_default_models(&catalog, &bad).is_err(), "{bad:?}"); }
+        assert_eq!(serde_json::to_value(&ok).unwrap()["preferred"], "claude");
+    }
 }

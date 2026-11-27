@@ -25,6 +25,7 @@ pub struct Live {
 
 pub struct Manager {
     pub(crate) claude: std::sync::OnceLock<Arc<crate::claude::Claude>>,
+    pub(crate) speech: Arc<crate::speech::Speech>,
     pub store: Store,
     pub(crate) project_git: crate::project_git::Cache,
     pub(crate) file_slots: tokio::sync::Semaphore,
@@ -44,6 +45,7 @@ impl Manager {
     pub fn new(store: Store) -> Arc<Self> {
         Arc::new(Self {
             claude: Default::default(),
+            speech: Default::default(),
             store,
             project_git: Default::default(),
             file_slots: tokio::sync::Semaphore::new(8),
@@ -246,6 +248,7 @@ impl Manager {
                 let thread=result["thread"]["id"].as_str().context("missing new thread id")?.to_string();
                 self.store.thread(id,&thread)?;
                 self.store.enable_context_reporting(id)?;
+                crate::speech::Speech::tool_registered(&self.store, id)?;
                 thread
             };
             let mut prepared=self.store.prompt_record(&format!("prepared/{id}"))?;
@@ -396,6 +399,26 @@ impl Manager {
             subagents.item(&message["params"]["item"]);
             runtime_changed |= before != subagents.active();
         }
+        if method == "item/tool/call" && message.get("id").is_some()
+            && message["params"]["namespace"] == "demodex" && message["params"]["tool"] == "speak"
+        {
+            // Synthesis takes seconds; answer asynchronously so this session's
+            // event stream keeps flowing. The RPC generation is captured here.
+            let Some(owned) = sessions.get(id).cloned() else { return Ok(()); };
+            drop(sessions);
+            drop(turn);
+            let manager = self.clone();
+            let id = id.to_owned();
+            let (request_id, params) = (message["id"].clone(), message["params"].clone());
+            tokio::spawn(async move {
+                let result = manager.speech.speak(&manager.store, &id, &owned.thread, &params).await;
+                // speak() returns an already-formed tool response; only errors need wrapping.
+                let result = result.unwrap_or_else(|error| crate::session_context::response(Err(error)));
+                let _ = owned.rpc.send(json!({"id":request_id,"result":result})).await;
+                manager.session_changed(&id, true);
+            });
+            return Ok(());
+        }
         if method == "item/tool/call" && message.get("id").is_some() {
             // Never execute a tool delivered by a superseded RPC generation.
             let result = self
@@ -511,6 +534,8 @@ impl Manager {
         }
         let live = self.runtime(id).await?;
         let session = self.store.get(id)?;
+        let speech = self.speech.hint(&self.store, id)?;
+        let input = speech_input(text, speech.as_ref());
         // Serialize selection with turn notifications. An idle submission binds
         // current executor IDs; a busy submission steers that exact active turn.
         let mut turn = live.turn.lock().await;
@@ -523,7 +548,7 @@ impl Manager {
                 .call(
                     "turn/steer",
                     json!({"threadId":live.thread,
-                "expectedTurnId":active_turn,"input":[{"type":"text","text":text}],
+                "expectedTurnId":active_turn,"input":input,
                 "clientUserMessageId":client_message_id}),
                 )
                 .await;
@@ -567,7 +592,7 @@ impl Manager {
                 .call(
                     "turn/start",
                     json!({"threadId":live.thread,
-                "clientUserMessageId":client_message_id,"input":[{"type":"text","text":text}],
+                "clientUserMessageId":client_message_id,"input":input,
                 "environments":environment_params(&targets)}),
                 )
                 .await?;
@@ -576,6 +601,7 @@ impl Manager {
             (result, "demodex/promptAccepted")
         };
         drop(turn);
+        if let Some((_, enabled)) = speech { crate::speech::Speech::announced(&self.store, id, enabled)?; }
         self.store.event(id,&json!({"method":method,"params":{"text":text,"turnId":result.get("turnId").unwrap_or(&result["turn"]["id"]),"queuedSubmission":result["queuedSubmission"]}}))?;
         self.session_changed(id, true);
         Ok(result)
@@ -598,9 +624,11 @@ impl Manager {
             turn.is_some(),
             "The session is idle. Use Send to start work; nothing was queued"
         );
+        let speech = self.speech.hint(&self.store, id)?;
         let result = live.rpc.call("thread/queue/add", json!({"threadId":live.thread,
-            "input":[{"type":"text","text":text}],"clientUserMessageId":uuid::Uuid::new_v4().to_string()})).await?;
+            "input":speech_input(text, speech.as_ref()),"clientUserMessageId":uuid::Uuid::new_v4().to_string()})).await?;
         drop(turn);
+        if let Some((_, enabled)) = speech { crate::speech::Speech::announced(&self.store, id, enabled)?; }
         self.store.event(id,&json!({"method":"demodex/promptQueued","params":{"text":text,"queuedSubmission":result["queuedSubmission"]}}))?;
         self.changed();
         Ok(result)
@@ -859,6 +887,13 @@ fn environment_params(targets: &[Target]) -> Value {
             .map(|t| json!({"environmentId":t.id,"cwd":t.cwd}))
             .collect::<Vec<_>>()
     )
+}
+
+/// User text first, then an optional separate Demodex speech note.
+fn speech_input(text: &str, speech: Option<&(String, bool)>) -> Value {
+    let mut input = vec![json!({"type":"text","text":text})];
+    if let Some((hint, _)) = speech { input.push(json!({"type":"text","text":hint})); }
+    Value::Array(input)
 }
 
 #[cfg(test)]
