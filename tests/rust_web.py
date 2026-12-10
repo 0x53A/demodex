@@ -375,8 +375,87 @@ with tempfile.TemporaryDirectory(prefix="demodex-rust-web-") as temporary:
             page.get_by_role('button',name='+ New Session',exact=True).click()
             expect(creation.get_by_label('Session name (optional)',exact=True)).to_have_value('')
             expect(creation.get_by_label('Sandbox', exact=True)).to_have_value('workspace-write')
+
+            tabs = creation.get_by_role('group', name='Session kind')
+            original_dialog = creation.element_handle()
+            original_viewport = page.viewport_size
+            for width in (1200, 390):
+                page.set_viewport_size({'width': width, 'height': 850})
+                tab_bounds = tabs.bounding_box()
+                for label, action in (
+                    ('Antigravity (ACP)', 'Start Antigravity (ACP)'),
+                    ('Antigravity CLI', 'Start Antigravity CLI'),
+                    ('Codex / Claude', 'Create session'),
+                ):
+                    tab = tabs.get_by_role('button', name=label, exact=True)
+                    tab.press('Enter')
+                    expect(tab).to_have_attribute('aria-pressed', 'true')
+                    expect(creation.get_by_role('button', name=action, exact=True)).to_be_in_viewport()
+                    assert creation.evaluate('(dialog, original) => dialog === original', original_dialog)
+                    assert tabs.bounding_box() == tab_bounds, f'Tab row moved on {label} at {width}px'
+                    expect(tab).to_be_focused()
+            page.set_viewport_size(original_viewport)
             creation.press('Escape')
             expect(creation).to_have_count(0)
+
+            # Exercise ACP folder-share saves without booting a VM or running agy.
+            project = directory / 'shared-project'
+            project.mkdir()
+            vm_config = {
+                'packages': ['antigravity-cli'], 'allow_unfree': True, 'nixpkgs': '',
+                'host_cache': False, 'keyring': True, 'shares': [],
+            }
+            pin = {'reference': 'nixpkgs', 'url': 'fixture', 'nar_hash': 'fixture', 'path': '/nix/store/fixture'}
+            with sqlite3.connect(directory / 'state/state.sqlite') as db:
+                db.executemany(
+                    """INSERT INTO environments(id,name,memory_mib,cpus,internet,status,config,pin)
+                       VALUES(?,?,1024,1,1,'stopped',?,?)""",
+                    [(name, name, json.dumps(vm_config), json.dumps(pin)) for name in ('acp-vm-a', 'acp-vm-b')],
+                )
+            page.set_viewport_size({'width': 390, 'height': 850})
+            page.get_by_role('button', name='+ New Session', exact=True).click()
+            creation.get_by_role('button', name='Antigravity (ACP)', exact=True).click()
+            vm_picker = creation.get_by_role('combobox').filter(
+                has=page.get_by_role('option', name='acp-vm-a · stopped', exact=True)
+            )
+            expect(vm_picker).to_be_visible()
+            vm_picker.select_option('acp-vm-a')
+            shares = creation.get_by_label('Folder shares', exact=False)
+            cwd = creation.get_by_label('Working directory in the VM', exact=True)
+            save_shares = creation.get_by_role('button', name='Save folder shares', exact=True)
+            shares.fill('missing arrow')
+            expect(save_shares).to_be_disabled()
+            expect(creation.get_by_role('button', name='Start VM', exact=True)).to_be_disabled()
+            expect(creation).to_contain_text('Use HOST -> GUEST')
+            creation.get_by_role('button', name='Reset folder shares', exact=True).click()
+            expect(shares).to_have_value('')
+            mapping = f'{project} -> /home/worker/project :ro'
+            shares.fill(mapping)
+            vm_picker.select_option('acp-vm-b')
+            expect(shares).to_have_value('')
+            vm_picker.select_option('acp-vm-a')
+            expect(shares).to_have_value('')
+            shares.fill(f'{project}/ -> /home/worker/project/ :ro')
+            save_shares.click()
+            expect(cwd).to_have_value('/home/worker/project')
+            expect(shares).to_have_value(mapping)
+            expect(save_shares).to_be_disabled()
+            with sqlite3.connect(directory / 'state/state.sqlite') as db:
+                configs = dict(db.execute("SELECT id,config FROM environments WHERE id IN ('acp-vm-a','acp-vm-b')"))
+                assert json.loads(configs['acp-vm-a']) == {
+                    **vm_config, 'shares': [{'host': str(project), 'guest': '/home/worker/project', 'writable': False}],
+                }
+                assert json.loads(configs['acp-vm-b']) == vm_config
+            shares.fill('')
+            save_shares.click()
+            expect(cwd).to_have_value('/home/worker')
+            expect(save_shares).to_be_disabled()
+            creation.press('Escape')
+            expect(creation).to_have_count(0)
+            with sqlite3.connect(directory / 'state/state.sqlite') as db:
+                db.execute("DELETE FROM environments WHERE id IN ('acp-vm-a','acp-vm-b')")
+            page.set_viewport_size({'width': 1200, 'height': 850})
+            print('CHECK: ACP VM folder shares, validation, save, removal and VM switching', flush=True)
             from wormhole_client import api as actor_api
             actor_api(host, token, '/sessions', {'name':'Wormhole fixture','endpoint':f'ws://127.0.0.1:{codex_port}','targets':[{'id':'fixture-host','url':f'ws://127.0.0.1:{git_port}','cwd':'/home/operator/src'}]})
             page.locator('.session').filter(has_text='Wormhole fixture').click()
@@ -919,6 +998,11 @@ with tempfile.TemporaryDirectory(prefix="demodex-rust-web-") as temporary:
             fresh.locator(".connection").filter(has=fresh.locator("small", has_text=second_host)).get_by_role("button", name="Delete").click()
             expect(fresh.locator(".connection")).to_have_count(1)
             assert second_token not in fresh.evaluate("localStorage.getItem('demodex-connections')")
+            assert second_host not in fresh.evaluate("JSON.parse(localStorage.getItem('demodex-hosts'))")
+            assert fresh.evaluate("JSON.parse(sessionStorage.getItem('demodex-rust-view')).host") == ""
+            fresh.reload()
+            expect(fresh.get_by_role("heading", name="Connections", exact=True)).to_be_visible()
+            expect(fresh.locator(".connection")).to_have_count(1)
             fresh.close()
             assert codex.connections == 1
             # Session identity is separate from title, thread UUID and executor cwd.

@@ -195,8 +195,10 @@ impl Terminal {
                 lines.push(String::new());
             }
         }
-        for url in find_links(&lines) {
-            if !links.iter().any(|l| l.starts_with(&url)) {
+        for text in find_links(&lines) {
+            if let demodex_protocol::LinkDestination::Web { url, .. } = demodex_protocol::links::classify(&text)
+                && !links.iter().any(|l| l.starts_with(&url))
+            {
                 links.push(url);
             }
         }
@@ -253,11 +255,10 @@ impl vt100::Callbacks for Hooks {
     fn unhandled_osc(&mut self, _: &mut vt100::Screen, params: &[&[u8]]) {
         if params.first() == Some(&b"8".as_slice())
             && let Some(uri) = params.get(2).and_then(|u| std::str::from_utf8(u).ok())
-            && (uri.starts_with("https://") || uri.starts_with("http://"))
-            && uri.len() <= 8192
+            && let demodex_protocol::LinkDestination::Web { url, .. } = demodex_protocol::links::classify(uri)
         {
-            self.links.retain(|l| l != uri);
-            self.links.push(uri.to_string());
+            self.links.retain(|l| l != &url);
+            self.links.push(url);
             if self.links.len() > 5 {
                 self.links.remove(0);
             }
@@ -265,7 +266,8 @@ impl vt100::Callbacks for Hooks {
     }
     fn copy_to_clipboard(&mut self, _: &mut vt100::Screen, _ty: &[u8], data: &[u8]) {
         use base64::Engine;
-        if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data)
+        if data.len() <= (1024_usize * 1024).div_ceil(3) * 4
+            && let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data)
             && bytes.len() <= 1024 * 1024
         {
             self.clipboard = Some(String::from_utf8_lossy(&bytes).into_owned());

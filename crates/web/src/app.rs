@@ -116,11 +116,13 @@ pub struct App {
     show_new_session: bool,
     show_saved_search: bool,
     new_target_setup: String,
+    acp_share_draft: Option<(String, String)>,
     staged_ssh: Option<demodex_protocol::SshTarget>,
     dialog_epoch: u64,
     error_epoch: Option<u64>,
     show_server_settings: bool,
     show_diagnostics: bool,
+    diagnostics_serial: u64,
     pending: Vec<Value>,
     queued: Vec<Value>,
     queue_error: String,
@@ -188,6 +190,7 @@ pub enum Msg {
     Controls(bool),
     ReorderMode,
     NewSession(bool),
+    AcpShareDraft(Option<(String, String)>),
     NewProjectSession((String, String)),
     SavedSearch(bool),
     NewTargetSetup(String),
@@ -198,7 +201,7 @@ pub enum Msg {
     ServerSettings(bool),
     Background(bool),
     Diagnostics(bool),
-    DiagnosticsLoaded(u64, String, Result<Vec<Value>, String>),
+    DiagnosticsLoaded(u64, u64, String, Result<Vec<Value>, String>),
     LoadModels,
     ModelsLoaded(u64, u64, String, Result<Value, String>),
     LoadNewModels,
@@ -258,6 +261,7 @@ impl App {
             self.older_error.clear();
             self.prepend_scroll = None;
             self.voice_busy = false;
+            self.upload_queue.clear();
             self.saved.selected = id;
         }
         self.current = self.sessions.iter()
@@ -327,6 +331,54 @@ impl App {
             self.error = "Browser navigation could not be updated.".into();
         }
     }
+    fn clear_host_view(&mut self) {
+        self.reorder_mode = false;
+        self.show_diagnostics = false;
+        self.show_background = false;
+        self.background = Value::Null;
+        self.show_controls = false;
+        self.controls = Value::Null;
+        self.models = Value::Null;
+        self.model_error.clear();
+        self.conversations = crate::transcript::ConversationCache::default();
+        self.saved.selected.clear();
+        self.saved.page.clear();
+        self.events.clear();
+        self.event_count = 0;
+        self.history_loaded = false;
+        self.older = None;
+        self.older_loading = false;
+        self.older_serial += 1;
+        self.older_error.clear();
+        self.prepend_scroll = None;
+        self.reads.reset(true);
+        self.transcript = crate::transcript::Transcript::default();
+        self.current = Value::Null;
+        self.sessions.clear();
+        self.project_git.clear();
+        self.project_git_error.clear();
+        self.saved_threads.clear();
+        self.pending.clear();
+        self.runtime = Value::Null;
+        self.claude_usage = Value::Null;
+        self.environments.clear();
+        self.targets.clear();
+        self.target_selection = Value::Null;
+        self.receipt.clear();
+        self.target_notice.clear();
+        self.queued.clear();
+        self.queue_error.clear();
+        self.targets_pending = false;
+        self.cursor = None;
+        self.login = Value::Null;
+    }
+
+    fn store_hosts(&self) {
+        if let Ok(Some(storage)) = window().local_storage() {
+            let _ = storage.set_item("demodex-hosts", &serde_json::to_string(&self.hosts).unwrap());
+        }
+    }
+
     fn store_connections(&mut self) {
         let ok = window()
             .local_storage()
@@ -382,13 +434,18 @@ impl App {
     }
 
     fn can_send(&self) -> bool {
+        let status = text(&self.current, "status");
         self.connected
             && !self.voice_busy
             && !self.busy
             && !self.current.is_null()
             && self.current["archived"] != true
             && !self.saved.selected.is_empty()
-            && !matches!(text(&self.current, "status"), "disconnected" | "connecting")
+            && !matches!(status, "disconnected" | "connecting")
+            // ACP steers an active turn, but waits for permission answers.
+            && !(self.current["acp"].is_object()
+                && (status == "waiting"
+                    || self.pending.iter().any(|p| text(p, "state") == "pending")))
             && !self.saved.draft().trim().is_empty()
     }
     fn token_key(&self) -> String {
@@ -407,6 +464,49 @@ impl App {
             }
         }
     }
+    fn upload_attachment(&mut self, ctx: &Context<Self>, file: web_sys::File) {
+        if self.busy || !self.connected || self.saved.selected.is_empty() {
+            self.error = if self.busy {
+                "Wait for the current request before attaching a file"
+            } else {
+                "Open a connected session before attaching a file"
+            }
+            .into();
+            return;
+        }
+        if file.size() > 32.0 * 1024.0 * 1024.0 {
+            self.error = "Files are limited to 32 MiB".into();
+            self.upload_queue.clear();
+        } else {
+            let draft = self.saved.draft();
+            let end = draft.encode_utf16().count() as u32;
+            let (start, end) = self
+                .prompt_ref
+                .cast::<HtmlTextAreaElement>()
+                .map(|el| {
+                    (
+                        el.selection_start().ok().flatten().unwrap_or(end),
+                        el.selection_end().ok().flatten().unwrap_or(end),
+                    )
+                })
+                .unwrap_or((end, end));
+            let id = self.saved.selected.clone();
+            self.upload_anchor = Some((id.clone(), draft, start, end));
+            self.busy = true;
+            self.error.clear();
+            let generation = self.generation;
+            ctx.link().send_future(async move {
+                let name = file.name();
+                let image = file.size() > 0.0 && file.size() <= 32.0 * 1024.0 * 1024.0 && matches!(file.type_().as_str(), "image/png" | "image/jpeg" | "image/gif" | "image/webp");
+                let result = wasm_bindgen_futures::JsFuture::from(file.array_buffer())
+                    .await
+                    .map(|buffer| js_sys::Uint8Array::new(&buffer).to_vec())
+                    .map_err(|_| "Could not read the file".to_owned());
+                Msg::AttachmentRead(generation, id, name, image, result)
+            });
+        }
+    }
+
     fn request(&mut self, ctx: &Context<Self>, operation: Operation) {
         let origin = RequestOrigin {
             epoch: self.dialog_epoch,
@@ -522,9 +622,6 @@ impl Component for App {
             }
             Err(()) => enter_sends_error = ENTER_SENDS_STORAGE_ERROR.into(),
         }
-        if saved.host.is_empty() {
-            saved.host = default_host();
-        }
         let push_route=crate::notifications::route();
         if let Some(route)=&push_route {
             // A push opens a new page; keep draft state for the previous server.
@@ -537,15 +634,6 @@ impl Component for App {
         // but discard legacy persisted form drafts for every host.
         dialogs::discard_saved_dialogs(&mut saved);
         // Retain the existing token when migrating a same-origin Svelte installation.
-        let token = storage_get(&format!("demodex-token:{}", saved.host))
-            .or_else(|| {
-                if saved.host == window().location().origin().unwrap_or_default() {
-                    storage_get("demodex-token")
-                } else {
-                    None
-                }
-            })
-            .unwrap_or_default();
         let hosts = window()
             .local_storage()
             .ok()
@@ -559,6 +647,16 @@ impl Component for App {
             .flatten()
             .and_then(|s| s.get_item("demodex-connections").ok().flatten())
             .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        let token = storage_get(&format!("demodex-token:{}", saved.host))
+            .or_else(|| {
+                if saved.host == window().location().origin().unwrap_or_default() {
+                    storage_get("demodex-token")
+                } else {
+                    None
+                }
+            })
+            .or_else(|| connections.iter().find(|c| c.url == saved.host).map(|c| c.token.clone()))
             .unwrap_or_default();
         let connection_name = connections
             .iter()
@@ -652,12 +750,14 @@ impl Component for App {
             show_new_session: false,
             show_saved_search: false,
             new_target_setup: String::new(),
+            acp_share_draft: None,
             staged_ssh: None,
             dialog_epoch: 0,
             error_epoch: None,
             voice_busy: false,
             show_server_settings: false,
             show_diagnostics: false,
+            diagnostics_serial: 0,
             pending: vec![],
             queued: vec![],
             queue_error: String::new(),
@@ -926,6 +1026,7 @@ impl Component for App {
                 }
                 self.connections.retain(|c| c.url != url);
                 self.hosts.retain(|host| host != &url);
+                self.store_hosts();
                 if let Ok(Some(storage)) = window().session_storage() {
                     let _ = storage.remove_item(&format!("demodex-token:{url}"));
                     if url == window().location().origin().unwrap_or_default() {
@@ -933,16 +1034,23 @@ impl Component for App {
                     }
                 }
                 if url == self.saved.host {
+                    self.clear_host_view();
+                    self.saved.switch_host(String::new());
+                    self.upload_queue.clear();
+                    self.upload_anchor = None;
+                    self.connections_page = true;
                     crate::speech::stop();
                     self.generation += 1;
-                self.voice_busy = false;
+                    self.voice_busy = false;
                     self.search.reset(String::new());
                     self.retry = None;
                     self.client = None;
                     self.connected = false;
                     self.reads.reset(false);
+                    self.record_navigation(true);
                 }
-                if url == self.host_input.trim_end_matches('/') {
+                if url == self.host_input.trim().trim_end_matches('/') {
+                    self.host_input.clear();
                     self.token.clear();
                     self.connection_name.clear();
                 }
@@ -979,46 +1087,10 @@ impl Component for App {
                     return false;
                 }
                 let host = self.host_input.trim().trim_end_matches('/').to_owned();
+                self.upload_queue.clear();
+                self.upload_anchor = None;
                 if host != self.saved.host {
-                    self.reorder_mode = false;
-                    self.show_diagnostics = false;
-                    self.show_background = false;
-                    self.background = Value::Null;
-                    self.show_controls = false;
-                    self.controls = Value::Null;
-                    self.models = Value::Null;
-                    self.model_error.clear();
-                    self.conversations = crate::transcript::ConversationCache::default();
-                    self.saved.selected.clear();
-                    self.saved.page.clear();
-                    self.events.clear();
-                    self.event_count = 0;
-                    self.history_loaded = false;
-                    self.older = None;
-                    self.older_loading = false;
-                    self.older_serial += 1;
-                    self.older_error.clear();
-                    self.prepend_scroll = None;
-                    self.reads.reset(true);
-                    self.transcript = crate::transcript::Transcript::default();
-                    self.current = Value::Null;
-                    self.sessions.clear();
-                    self.project_git.clear();
-                    self.project_git_error.clear();
-                    self.saved_threads.clear();
-                    self.pending.clear();
-                    self.runtime = Value::Null;
-                    self.claude_usage = Value::Null;
-                    self.environments.clear();
-                    self.targets.clear();
-                    self.target_selection = Value::Null;
-                    self.receipt.clear();
-                    self.target_notice.clear();
-                    self.queued.clear();
-                    self.queue_error.clear();
-                    self.targets_pending = false;
-                    self.cursor = None;
-                    self.login = Value::Null;
+                    self.clear_host_view();
                 }
                 crate::speech::stop();
                 self.saved.switch_host(host.clone());
@@ -1069,6 +1141,7 @@ impl Component for App {
                             if old_url != self.saved.host {
                                 self.connections.retain(|c| c.url != old_url);
                                 self.hosts.retain(|host| host != &old_url);
+                                self.store_hosts();
                                 if let Ok(Some(storage)) = window().session_storage() {
                                     let _ = storage.remove_item(&format!("demodex-token:{old_url}"));
                                     if old_url == window().location().origin().unwrap_or_default() {
@@ -1110,12 +1183,7 @@ impl Component for App {
                         storage_set(&self.token_key(), &self.token);
                         if !self.hosts.contains(&self.saved.host) {
                             self.hosts.push(self.saved.host.clone());
-                            if let Ok(Some(storage)) = window().local_storage() {
-                                let _ = storage.set_item(
-                                    "demodex-hosts",
-                                    &serde_json::to_string(&self.hosts).unwrap(),
-                                );
-                            }
+                            self.store_hosts();
                         }
                         ctx.link().send_message(Msg::Refresh);
                     }
@@ -1137,6 +1205,8 @@ impl Component for App {
                     return false;
                 }
                 if closed {
+                    self.upload_queue.clear();
+                    self.upload_anchor = None;
                     crate::speech::stop();
                     if self.error.is_empty() {
                         self.error = "Connection to the host was lost. Reconnecting automatically; commands will not be replayed. Check Tailscale and the browser's local-network permissions if it cannot reconnect.".into();
@@ -1154,7 +1224,7 @@ impl Component for App {
                 }
             }
             Msg::Retry => {
-                if self.connection_editor {
+                if self.connection_editor || self.saved.host.is_empty() {
                     return false;
                 }
                 if self.host_input.trim_end_matches('/') != self.saved.host {
@@ -1384,6 +1454,10 @@ impl Component for App {
                 }
             }
             Msg::Field(name, value) => {
+                if name == "new_acp_vm" {
+                    self.acp_share_draft = None;
+                    self.saved.fields.remove("new_acp_cwd");
+                }
                 if matches!(name.as_str(), "new_effort" | "new_tier") { self.saved.fields.insert("new_model_choice".into(), "manual".into()); }
                 if name == "session_view"
                     && (self.saved.field("session_view") == "flat") != (value == "flat")
@@ -1402,6 +1476,7 @@ impl Component for App {
                 if name == "resume_session" && value == "true" { self.saved.fields.remove("thread_id"); }
                 self.saved.fields.insert(name, value);
             }
+            Msg::AcpShareDraft(draft) => self.acp_share_draft = draft,
             Msg::Background(open) => {
                 self.show_background = open;
                 self.show_controls = false;
@@ -1413,6 +1488,8 @@ impl Component for App {
             Msg::Diagnostics(open) => {
                 self.show_background = false;
                 self.show_diagnostics = open;
+                self.diagnostics_serial += 1;
+                let serial = self.diagnostics_serial;
                 self.show_controls = false;
                 if open && let Some(client) = self.client.clone() {
                     self.events.clear();
@@ -1427,16 +1504,16 @@ impl Component for App {
                                 let value = client.read(Operation::Events { id: id.clone(), after }).await.map_err(|e|format!("{e:#}"))?;
                                 let batch = value.as_array().ok_or("Invalid event response")?;
                                 events.extend(batch.iter().filter(|v|v["seq"].as_i64().unwrap_or(0) <= end).cloned());
-                                if batch.len() < 500 || events.last().and_then(|v|v["seq"].as_i64()).unwrap_or(0) >= end { break; }
+                                if batch.len() < 500 || batch.last().and_then(|v|v["seq"].as_i64()).is_none_or(|seq| seq >= end || seq <= after) { break; }
                             }
                             Ok(events)
                         }.await;
-                        Msg::DiagnosticsLoaded(generation, id, result)
+                        Msg::DiagnosticsLoaded(generation, serial, id, result)
                     });
                 }
             }
-            Msg::DiagnosticsLoaded(generation, id, result) => {
-                if generation != self.generation || id != self.saved.selected || !self.show_diagnostics { return false; }
+            Msg::DiagnosticsLoaded(generation, serial, id, result) => {
+                if generation != self.generation || serial != self.diagnostics_serial || id != self.saved.selected || !self.show_diagnostics { return false; }
                 match result { Ok(events) => self.events = events, Err(error) => self.error = error }
             }
             Msg::ReorderMode => {
@@ -1564,56 +1641,21 @@ impl Component for App {
                 }
             }
             Msg::UploadFiles(files) => {
-                if !self.connected { self.error = "Connect to the host before attaching a file".into(); return true; }
+                if !self.connected || self.saved.selected.is_empty() {
+                    self.error = "Open a connected session before attaching files".into();
+                    return true;
+                }
                 self.upload_queue.extend(files);
                 if !self.busy { ctx.link().send_message(Msg::NextUpload); }
             }
             Msg::NextUpload => {
-                if !self.busy { if let Some(file) = self.upload_queue.pop_front() { ctx.link().send_message(Msg::UploadAttachment(file)); } }
-            }
-            Msg::UploadAttachment(file) => {
-                if self.busy || !self.connected {
-                    self.error = if self.busy {
-                        "Wait for the current request before attaching a file"
-                    } else {
-                        "Connect to the host before attaching a file"
-                    }
-                    .into();
-                    return true;
-                }
-                if file.size() > 32.0 * 1024.0 * 1024.0 {
-                    self.error = "Files are limited to 32 MiB".into();
-                } else {
-                    let draft = self.saved.draft();
-                    let end = draft.encode_utf16().count() as u32;
-                    let (start, end) = self
-                        .prompt_ref
-                        .cast::<HtmlTextAreaElement>()
-                        .map(|el| {
-                            (
-                                el.selection_start().ok().flatten().unwrap_or(end),
-                                el.selection_end().ok().flatten().unwrap_or(end),
-                            )
-                        })
-                        .unwrap_or((end, end));
-                    let id = self.saved.selected.clone();
-                    self.upload_anchor = Some((id.clone(), draft, start, end));
-                    self.busy = true;
-                    self.error.clear();
-                    let generation = self.generation;
-                    ctx.link().send_future(async move {
-                        let name = file.name();
-                        let image = file.size() > 0.0 && file.size() <= 32.0 * 1024.0 * 1024.0 && matches!(file.type_().as_str(), "image/png" | "image/jpeg" | "image/gif" | "image/webp");
-                        let result = wasm_bindgen_futures::JsFuture::from(file.array_buffer())
-                            .await
-                            .map(|buffer| js_sys::Uint8Array::new(&buffer).to_vec())
-                            .map_err(|_| "Could not read the file".to_owned());
-                        Msg::AttachmentRead(generation, id, name, image, result)
-                    });
+                if !self.busy && let Some(file) = self.upload_queue.pop_front() {
+                    self.upload_attachment(ctx, file);
                 }
             }
+            Msg::UploadAttachment(file) => self.upload_attachment(ctx, file),
             Msg::AttachmentRead(generation, id, name, image, result) => {
-                if generation != self.generation {
+                if generation != self.generation || !self.connected {
                     return false;
                 }
                 self.busy = false;
@@ -1774,6 +1816,7 @@ impl Component for App {
                             Operation::HostSession { .. }
                             | Operation::ExternalSession { .. }
                             | Operation::CreateTerminalSession { .. }
+                            | Operation::CreateAcpSession { .. }
                             | Operation::EnvironmentSession { .. } if same_dialog => {
                                 ctx.link()
                                     .send_message(Msg::Select(text(&value, "id").into()));
@@ -1791,6 +1834,15 @@ impl Component for App {
                                 }
                                 self.new_target_setup.clear();
                                 self.target_notice = "VM created and started. Select it in a session's Execution targets.".into();
+                            }
+                            Operation::UpdateEnvironment { id, .. } if same_dialog && self.show_new_session => {
+                                self.reads.supersede(Resource::Environments);
+                                if let Some(vm) = self.environments.iter_mut().find(|vm| vm["id"] == id) {
+                                    *vm = value;
+                                }
+                                if same_dialog && self.acp_share_draft.as_ref().is_some_and(|(vm, _)| vm == &id) {
+                                    self.acp_share_draft = None;
+                                }
                             }
                             Operation::CreateContainer { .. } if same_dialog => {
                                 if self.show_new_session && self.new_target_setup == "container" {
@@ -1983,9 +2035,15 @@ impl Component for App {
             }
             Msg::Answer(pending, decision) => {
                 let key = text(&pending, "key").to_owned();
-                let result = if let Some(decision) = decision {
+                let method = text(&pending, "method");
+                let result = if method == "session/request_permission" {
+                    match decision.as_deref() {
+                        Some("__cancel__") | None => json!({"outcome": {"outcome": "cancelled"}}),
+                        Some(option_id) => json!({"outcome": {"outcome": "selected", "optionId": option_id}}),
+                    }
+                } else if let Some(decision) = decision {
                     json!({"decision":decision})
-                } else if text(&pending, "method") == "item/tool/requestUserInput" {
+                } else if method == "item/tool/requestUserInput" {
                     let mut answers = serde_json::Map::new();
                     for question in array(&pending["params"]["questions"]) {
                         let id = text(&question, "id");
@@ -2134,6 +2192,8 @@ impl Component for App {
                         <div class="usage-overview">
                         {crate::usage::weekly(&self.runtime,self.connected)}
                         {crate::usage::claude(&self.claude_usage,self.connected)}
+                        {crate::usage::antigravity(&self.runtime, &self.environments, self.connected, self.busy,
+                            ctx.link().callback(|id| Msg::Run(Operation::RefreshAntigravityUsage { id })))}
                         {if self.connected{html!{<button class="server-settings-toggle" onclick={ctx.link().callback(|_|Msg::ServerSettings(true))} aria-label="Server settings" title={if crate::bug_reports::has_new(&self.runtime["bug_reports"]) {"New bug reports"} else {"Server settings"}}>{"Server settings"}{if crate::bug_reports::has_new(&self.runtime["bug_reports"]) {html!{<span class="bug-report-dot" role="status" aria-label="New bug reports" title="New bug reports">{"●"}</span>}} else {Html::default()}}</button>}}else{Html::default()}}
                         </div>
                     </header>
@@ -2296,6 +2356,7 @@ impl App {
         html! {<div class="error" role="alert"><pre>{&self.error}</pre><button onclick={ctx.link().callback(|_|Msg::Dismiss)}>{"Dismiss"}</button>{if !self.receipt.is_empty(){self.button(ctx,"Check command receipt",Operation::Receipt{id:self.receipt.clone()})}else{Html::default()}}</div>}
     }
     fn composer_model_picker(&self, ctx: &Context<Self>, working: bool) -> Html {
+        let is_acp = self.current["acp"].is_object();
         let effective = &self.controls["settings"]["effective"];
         let field = |name: &str, fallback: &str| self.saved.fields
             .get(&format!("control:{}:{name}", self.saved.selected)).cloned()
@@ -2307,8 +2368,9 @@ impl App {
         let disabled = self.busy || !self.connected || self.controls["connected"] != true
             || self.current["archived"] == true || working || models.is_empty();
         let normalize_tier = |value: &str| if value == "default" { String::new() } else { value.to_owned() };
-        let pending = selected != text(effective,"model") || effort != text(effective,"effort")
-            || normalize_tier(&tier) != normalize_tier(text(effective,"serviceTier"));
+        let pending = selected != text(effective,"model")
+            || (!is_acp && (effort != text(effective,"effort")
+                || normalize_tier(&tier) != normalize_tier(text(effective,"serviceTier"))));
         let operation = Operation::Model { id:self.saved.selected.clone(), input:demodex_protocol::ModelChoice {
             model:selected.clone(), effort:effort.clone(), service_tier:if tier.is_empty() || tier=="default" {None}else{Some(tier)},
         }};
@@ -2320,7 +2382,7 @@ impl App {
                 {if !selected.is_empty() && !models.iter().any(|m|text(m,"model")==selected){html!{<option value={selected.clone()} selected=true>{selected.clone()}</option>}}else{Html::default()}}
                 {for models.iter().map(|m|html!{<option value={text(m,"model").to_owned()} selected={text(m,"model")==selected}>{text(m,"displayName")}</option>})}
             </select></label>
-            {if pending {html!{<button type="button" disabled={disabled||selected.is_empty()||effort.is_empty()} onclick={ctx.link().callback(move |_|Msg::Run(operation.clone()))}>{"Apply model"}</button>}}else{Html::default()}}
+            {if pending {html!{<button type="button" disabled={disabled||selected.is_empty()||(!is_acp && effort.is_empty())} onclick={ctx.link().callback(move |_|Msg::Run(operation.clone()))}>{"Apply model"}</button>}}else{Html::default()}}
             {if !self.model_error.is_empty(){html!{<button type="button" title={self.model_error.clone()} disabled={self.busy||!self.connected} onclick={ctx.link().callback(|_|Msg::LoadModels)}>{"Retry models"}</button>}}else{Html::default()}}
         </div>}
     }
@@ -2352,11 +2414,13 @@ impl App {
         if self.current["terminal"].is_object() {
             return self.terminal_session_view(ctx, close);
         }
+        let is_acp = self.current["acp"].is_object();
+        let acp = &self.current["acp"];
         let id = self.saved.selected.clone();
         let status = text(&self.current, "status");
         let reconnect = status == "disconnected" && self.current["archived"] != true;
         let stored_error = text(&self.current, "error");
-        let writer_conflict = reconnect && demodex_protocol::active_writer_conflict(stored_error, text(&self.current, "thread_id"));
+        let writer_conflict = !is_acp && reconnect && demodex_protocol::active_writer_conflict(stored_error, text(&self.current, "thread_id"));
         let takeover = &self.controls["takeover"];
         let error = if matches!(stored_error, "host runtime is restarting; reconnect to resume" | "Host runtime disconnected; reconnect to resume") {
             if self.runtime["running"] == true { "Host runtime restarted. Reconnect to resume." } else { "Host runtime is unavailable. Start it in Server settings, then reconnect." }
@@ -2364,8 +2428,15 @@ impl App {
         let working = active(status);
         let waiting =
             status == "waiting" || self.pending.iter().any(|p| text(p, "state") == "pending");
+        let acp_vm_name = is_acp.then(|| {
+            self.environments
+                .iter()
+                .find(|vm| text(vm, "id") == text(acp, "environment_id"))
+                .map(|vm| text(vm, "name"))
+                .unwrap_or("missing VM")
+        });
         html! {<>
-            <div class="session-heading"><button class="back" onclick={ctx.link().callback(|_|Msg::Page(String::new()))}>{"← Sessions"}</button><div class="session-heading-text"><h1>{crate::overview::title(&self.current)}</h1><span class="agent-name">{crate::overview::identity(&self.current)}</span>{if !text(&self.current,"thread_id").is_empty(){html!{<code class="thread-reference" title="Codex thread UUID">{text(&self.current,"thread_id")}</code>}}else{Html::default()}}</div><span class={classes!("status",crate::overview::status_class(status))}>{status}</span>{close}</div>
+            <div class="session-heading"><button class="back" onclick={ctx.link().callback(|_|Msg::Page(String::new()))}>{"← Sessions"}</button><div class="session-heading-text"><h1>{crate::overview::title(&self.current)}</h1><span class="agent-name">{if is_acp { "Antigravity (ACP)".to_owned() } else { crate::overview::identity(&self.current) }}</span>{if is_acp {html!{<code class="thread-reference" title="VM working directory">{format!("{} · {}", acp_vm_name.unwrap_or("VM"), text(acp, "cwd"))}</code>}} else if !text(&self.current,"thread_id").is_empty(){html!{<code class="thread-reference" title="Codex thread UUID">{text(&self.current,"thread_id")}</code>}}else{Html::default()}}</div><span class={classes!("status",crate::overview::status_class(status))}>{status}</span>{close}</div>
             {if !error.is_empty(){html!{<div class="error session-error" role="status"><span>{error}</span>{if reconnect{self.button(ctx,"Reconnect",Operation::Connect{id:id.clone()})}else{Html::default()}}</div>}}else{Html::default()}}
             {if writer_conflict {html!{<section class="app-notice" aria-label="Codex takeover">
                 <p>{"Another Codex server is keeping this thread open. Closing its terminal may leave it running."}</p>
@@ -2417,26 +2488,27 @@ impl App {
             })}/><input type="file" multiple=true hidden=true ref={self.image_ref.clone()} aria-label="Upload file" onchange={ctx.link().batch_callback(|e:Event| {
                 let input=e.target_unchecked_into::<HtmlInputElement>();
                 let files:Vec<web_sys::File>=input.files().map(|f|(0..f.length()).filter_map(|i|f.get(i)).collect()).unwrap_or_default(); input.set_value(""); if files.is_empty(){None}else{Some(Msg::UploadFiles(files))}
-            })}/><div class="composer-submit"><button type="button" class="attachment-button" aria-label="Attach file" title={if self.busy && self.upload_anchor.is_some(){"Uploading…"}else{"Attach file (up to 32 MiB)"}} disabled={self.busy||!self.connected||(self.targets_pending&&working)} onclick={ctx.link().callback(|_|Msg::ChooseAttachment)}>
+            })}/><div class="composer-submit">{if !is_acp {html!{<button type="button" class="attachment-button" aria-label="Attach file" title={if self.busy && self.upload_anchor.is_some(){"Uploading…"}else{"Attach file (up to 32 MiB)"}} disabled={self.busy||!self.connected||(self.targets_pending&&working)} onclick={ctx.link().callback(|_|Msg::ChooseAttachment)}>
                 <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m21 11-8.5 8.5a6 6 0 0 1-8.5-8.5l9-9a4 4 0 0 1 5.7 5.7l-9 9a2 2 0 0 1-2.8-2.8L15 6"/></svg>
                 {if self.busy && self.upload_anchor.is_some(){html!{<span class="sr-only" role="status">{"Uploading…"}</span>}}else{Html::default()}}
-            </button>                {if self.connected && self.runtime["voice"]["configured"] == true {self.client.as_ref().map(|client| {
+            </button>}}else{Html::default()}}                {if self.connected && self.runtime["voice"]["configured"] == true {self.client.as_ref().map(|client| {
                     let generation = self.generation; let key = self.saved.key(); let busy_key = key.clone(); let component_key = format!("{}:{}", generation, key);
                     html!{<crate::voice::Voice key={component_key} client={client.clone()} session={id.clone()}
                         ontext={ctx.link().callback(move |text| Msg::VoiceText(generation, key.clone(), text))}
                         onbusy={ctx.link().callback(move |busy| Msg::VoiceBusy(generation, busy_key.clone(), busy))}/>}
                 }).unwrap_or_default()} else {Html::default()}}
-<button class="primary" title="Send now; during work, steer the current turn" disabled={!self.can_send()}>{"Send"}</button></div><div class="composer-actions"><label class="checkbox composer-enter-sends"><input type="checkbox" checked={enter_sends} onchange={ctx.link().callback(|e:Event|Msg::EnterSends(e.target_unchecked_into::<HtmlInputElement>().checked()))}/>{"Enter sends"}</label>{self.speech_toggle(ctx)}<button type="button" title="Start a separate turn after the current turn finishes" disabled={!self.can_send()||!(working||waiting)} onclick={ctx.link().callback(|_|Msg::Queue)}>{"Queue for later"}</button>{if working||waiting{self.button(ctx,"Interrupt",Operation::Interrupt{id:id.clone()})}else{html!{<button type="button" disabled=true>{"Interrupt"}</button>}}}
+<button class="primary" title={if is_acp {"Send to Antigravity; during work, it is inserted after the current step"} else {"Send now; during work, steer the current turn"}} disabled={!self.can_send()}>{"Send"}</button></div><div class="composer-actions"><label class="checkbox composer-enter-sends"><input type="checkbox" checked={enter_sends} onchange={ctx.link().callback(|e:Event|Msg::EnterSends(e.target_unchecked_into::<HtmlInputElement>().checked()))}/>{"Enter sends"}</label>{if !is_acp {self.speech_toggle(ctx)}else{Html::default()}}{if !is_acp {html!{<button type="button" title="Start a separate turn after the current turn finishes" disabled={!self.can_send()||!(working||waiting)} onclick={ctx.link().callback(|_|Msg::Queue)}>{"Queue for later"}</button>}}else{Html::default()}}{if working||waiting{self.button(ctx,"Interrupt",Operation::Interrupt{id:id.clone()})}else{html!{<button type="button" disabled=true>{"Interrupt"}</button>}}}
                 {self.composer_model_picker(ctx,working||waiting)}
                 <button type="button" class="controls-toggle" onclick={ctx.link().callback(|_|Msg::Controls(true))}>{"Session controls"}</button>
-                {if self.controls["goal"].is_object(){html!{<button type="button" class="goal-indicator" title={text(&self.controls["goal"],"objective").to_owned()} onclick={ctx.link().callback(|_|Msg::Controls(true))}>{format!("Goal · {}{}",text(&self.controls["goal"],"status"),if self.connected{""}else{" · stale"})}</button>}}else{Html::default()}}
-                <button type="button" class="background-toggle" onclick={ctx.link().callback(|_|Msg::Background(true))}>{self.background["data"].as_array().map(|rows|format!("Background terminals ({})",rows.len())).unwrap_or_else(||"Background terminals · unknown".into())}</button>
-                {crate::usage::context(&self.current,false)}
+                {if !is_acp && self.controls["goal"].is_object(){html!{<button type="button" class="goal-indicator" title={text(&self.controls["goal"],"objective").to_owned()} onclick={ctx.link().callback(|_|Msg::Controls(true))}>{format!("Goal · {}{}",text(&self.controls["goal"],"status"),if self.connected{""}else{" · stale"})}</button>}}else{Html::default()}}
+                {if !is_acp {html!{<button type="button" class="background-toggle" onclick={ctx.link().callback(|_|Msg::Background(true))}>{self.background["data"].as_array().map(|rows|format!("Background terminals ({})",rows.len())).unwrap_or_else(||"Background terminals · unknown".into())}</button>}}else{Html::default()}}
+                {if !is_acp {crate::usage::context(&self.current,false)}else{Html::default()}}
                 </div><p id="composer-shortcut" class="composer-shortcut">{if enter_sends {"Enter: send · Shift+Enter: newline"} else {"Enter: newline · Shift+Enter: send"}}</p></form>
             {self.background_panel(ctx)}
             {if self.show_controls {html!{<crate::modal::Modal title="Session controls" compact=true onclose={ctx.link().callback(|_|Msg::Controls(false))}>
                 <div class="compact-controls">
                 {self.rename_session_view(ctx)}
+                {if is_acp { self.acp_controls_view(ctx, working || waiting) } else { html!{<>
                 {self.controls_view(ctx,working||waiting)}
                 {if let Some(client)=self.client.clone(){let targets=array(&self.target_selection);if targets.is_empty(){html!{<crate::prompt_settings::InstructionPreview client={client} target={None::<demodex_protocol::Selection>}/>}}else{html!{<>{for targets.iter().map(|t|html!{<div role="group" aria-label={format!("Instructions · {}",text(t,"cwd"))}><p class="muted">{text(t,"cwd")}</p><crate::prompt_settings::InstructionPreview client={client.clone()} target={serde_json::from_value::<demodex_protocol::Selection>(t.clone()).ok()}/></div>})}</>}}}else{Html::default()}}
                 <crate::ui::Group class="control-section" label="Execution settings" title="Execution">
@@ -2454,6 +2526,7 @@ impl App {
                     {crate::overview::context_view(&self.current,&self.targets)}
                     <button onclick={ctx.link().callback(|_|Msg::Diagnostics(true))}>{format!("Protocol events ({})",self.event_count)}</button>
                 </crate::ui::Group>
+                </>}}}
                 <crate::ui::Group class="session-archive control-section" label="Archive session" title="Session history">
                     {if self.current["archived"]==true{html!{<><p class="muted">{"Archived on this server. Restore this session to resume work."}</p>{self.button(ctx,"Restore session",Operation::Archive{id:id.clone(),archived:false})}</>}}else{html!{<><p class="muted">{"Archive a stopped session without deleting its history."}</p>{if matches!(status,"idle"|"connected"|"disconnected") && !working && !waiting && self.queued.is_empty() && self.controls["goal"]["status"]!="active" {self.button(ctx,"Archive session",Operation::Archive{id:id.clone(),archived:true})}else{html!{<><button disabled=true>{"Archive session"}</button><p class="muted control-warning" role="status">{"Stop the current turn, pause any active goal, and remove queued messages before archiving."}</p></>}}}</>}}}
                 </crate::ui::Group>
@@ -2467,6 +2540,72 @@ impl App {
             </crate::modal::Modal>}}else{Html::default()}}
         </>}
     }
+    fn acp_controls_view(&self, ctx: &Context<Self>, working: bool) -> Html {
+        let id = self.saved.selected.clone();
+        let acp = &self.current["acp"];
+        let connected = self.controls["connected"] == true;
+        let disabled = self.busy || !self.connected || !connected || self.current["archived"] == true;
+        let modes = array(&self.controls["acp"]["modes"]["available"]);
+        let current_mode = text(&self.controls["acp"]["modes"], "current");
+        let current_mode = if current_mode.is_empty() { text(acp, "mode") } else { current_mode };
+        let selected_mode = self
+            .saved
+            .fields
+            .get(&format!("control:{id}:acp_mode"))
+            .cloned()
+            .unwrap_or_else(|| current_mode.to_owned());
+        let mode_op = Operation::SetAcpMode {
+            id: id.clone(),
+            mode: selected_mode.clone(),
+        };
+        let skip_permissions = acp["skip_permissions"] == true;
+        let toggle_skip_op = Operation::SetAcpSkipPermissions {
+            id: id.clone(),
+            skip_permissions: !skip_permissions,
+        };
+        let skip_disabled = self.busy || !self.connected || self.current["archived"] == true || working;
+        let mcp_servers = array(&acp["mcp_servers"]);
+        html! {<>
+            <crate::ui::Group class="control-section" title="Antigravity ACP">
+                <p>{"Working directory: "}<code>{text(acp, "cwd")}</code></p>
+                {if !text(acp, "acp_session_id").is_empty() {
+                    html!{<p>{"ACP session: "}<code>{text(acp, "acp_session_id")}</code></p>}
+                } else { Html::default() }}
+                {self.composer_model_picker(ctx, working)}
+                <div class="acp-mode-picker">
+                    <label>{"Execution mode"}<select disabled={disabled} value={selected_mode.clone()}
+                        onchange={ctx.link().callback(|e:Event|Msg::ControlField("acp_mode".into(),e.target_unchecked_into::<HtmlSelectElement>().value()))}>
+                        {if modes.is_empty() {
+                            html!{<>
+                                <option value="default" selected={selected_mode=="default"||selected_mode.is_empty()}>{"default"}</option>
+                                <option value="accept-edits" selected={selected_mode=="accept-edits"}>{"accept-edits"}</option>
+                                <option value="plan" selected={selected_mode=="plan"}>{"plan"}</option>
+                            </>}
+                        } else {
+                            html!{<>{for modes.iter().map(|m| html!{<option value={text(m,"id").to_owned()} selected={text(m,"id")==selected_mode}>{text(m,"name")}</option>})}</>}
+                        }}
+                    </select></label>
+                    {if !selected_mode.is_empty() && selected_mode != current_mode {
+                        html!{<button type="button" disabled={disabled} onclick={ctx.link().callback(move |_|Msg::Run(mode_op.clone()))}>{"Apply mode"}</button>}
+                    } else { Html::default() }}
+                </div>
+                <div class="acp-permissions-toggle">
+                    <p>{"Permissions: "}<strong>{if skip_permissions { "Auto-approve (--dangerously-skip-permissions)" } else { "Ask for approval" }}</strong></p>
+                    <button type="button" disabled={skip_disabled} onclick={ctx.link().callback(move |_|Msg::Run(toggle_skip_op.clone()))}>
+                        {if skip_permissions { "Require approval" } else { "Enable auto-approve in VM" }}
+                    </button>
+                    <p class="muted">{"Changing this while idle restarts agy acp and resumes the conversation."}</p>
+                </div>
+                {if !mcp_servers.is_empty() { html!{
+                    <div><h4>{"Attached MCP servers"}</h4><ul>
+                        {for mcp_servers.iter().map(|s| html!{<li><strong>{text(s,"name")}</strong>{" · "}<code>{format!("{}: {}", text(s,"transport"), text(s,"target"))}</code></li>})}
+                    </ul></div>
+                } } else { html!{<p class="muted">{"No extra MCP servers attached (using Antigravity's native VM tools and config)."}</p>} }}
+                <button type="button" onclick={ctx.link().callback(|_|Msg::Diagnostics(true))}>{format!("Protocol events ({})",self.event_count)}</button>
+            </crate::ui::Group>
+        </>}
+    }
+
     fn approval(&self, ctx: &Context<Self>, pending: &Value) -> Html {
         let disabled = self.busy || !self.connected || text(pending, "state") != "pending";
         let key = text(pending, "key");
@@ -2478,7 +2617,25 @@ impl App {
         html! {<section key={key.to_owned()} class="approval" aria-label={crate::approval::title(method)}>
             <div class="approval-heading"><h2>{crate::approval::title(method)}</h2><span class="approval-status" role="status">{crate::approval::status(text(pending,"state"),self.connected)}</span></div>
             {if unavailable{let key=key.to_owned();html!{<><p>{"The connection owning this request ended. No answer was selected automatically; this request cannot be answered on a new connection."}</p><button type="button" title="Hide this unavailable request in this browser tab without sending a response" onclick={ctx.link().callback(move |_|Msg::DismissRequest(key.clone()))}>{"Dismiss"}</button></>}}else{Html::default()}}
-            {if matches!(method,"item/commandExecution/requestApproval"|"item/fileChange/requestApproval") {
+            {if method == "session/request_permission" {
+                let options = array(&pending["params"]["options"]);
+                let cancel_pending = pending.clone();
+                html!{<>{crate::approval::summary(method,&pending["params"])}
+                    <div class="approval-actions">
+                        {for options.iter().map(|opt| {
+                            let option_id = text(opt, "optionId").to_owned();
+                            let label = {
+                                let name = text(opt, "name");
+                                if name.is_empty() { option_id.clone() } else { name.to_owned() }
+                            };
+                            let p = pending.clone();
+                            html!{<button type="button" disabled={disabled} onclick={ctx.link().callback(move |_|Msg::Answer(p.clone(), Some(option_id.clone())))}>{label}</button>}
+                        })}
+                        <button type="button" class="approval-cancel" disabled={disabled} onclick={ctx.link().callback(move |_|Msg::Answer(cancel_pending.clone(), Some("__cancel__".into())))}>{"Cancel"}</button>
+                    </div>
+                    {crate::approval::details(method,&pending["params"])}
+                </>}
+            } else if matches!(method,"item/commandExecution/requestApproval"|"item/fileChange/requestApproval") {
                 html!{<>{crate::approval::summary(method,&pending["params"])}
                     <div class="approval-actions">{for [("Approve once","accept","Allow this request"),("Decline","decline","Reject this request"),("Cancel turn","cancel","Stop the current turn")].into_iter().map(|(label,decision,hint)|{let p=pending.clone();html!{<button type="button" class={if decision=="cancel"{"approval-cancel"}else{""}} title={hint} disabled={disabled} onclick={ctx.link().callback(move |_|Msg::Answer(p.clone(),Some(decision.into())))}>{label}</button>}})}</div>
                     {crate::approval::details(method,&pending["params"])}

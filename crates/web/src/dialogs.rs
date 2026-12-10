@@ -60,6 +60,7 @@ impl App {
         self.dialog_epoch += 1;
         if previous.new_session && !next.new_session {
             self.share.creating = false;
+            self.acp_share_draft = None;
             self.saved.fields.retain(|key, _| !creation_field(key));
             self.staged_ssh = None;
         }

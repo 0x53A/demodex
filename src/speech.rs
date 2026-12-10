@@ -286,7 +286,7 @@ fn dechunk(mut body: &[u8]) -> Result<Vec<u8>> {
             .context("Invalid TTS chunk size")?;
         body = &body[line + 2..];
         if size == 0 { return Ok(out); }
-        ensure!(out.len() + size <= MAX_AUDIO, "TTS response exceeds {MAX_AUDIO} bytes");
+        ensure!(size <= MAX_AUDIO - out.len(), "TTS response exceeds {MAX_AUDIO} bytes");
         ensure!(body.len() >= size + 2 && &body[size..size + 2] == b"\r\n", "Truncated chunked TTS response");
         out.extend_from_slice(&body[..size]);
         body = &body[size + 2..];
@@ -326,6 +326,7 @@ fn parse_response(response: &[u8]) -> Result<Vec<u8>> {
         let message = serde_json::from_str::<Value>(&detail).ok().and_then(|v| v["error"]["message"].as_str().map(str::to_owned)).unwrap_or(detail);
         bail!(if status == 429 { format!("TTS service busy: {message}") } else { format!("TTS service returned {status}: {message}") });
     }
+    ensure!(body.len() <= MAX_AUDIO, "TTS response exceeds {MAX_AUDIO} bytes");
     ensure!(kind.starts_with("audio/wav") || kind.starts_with("audio/x-wav") || kind.starts_with("audio/wave"), "TTS service returned {kind:?}, expected audio/wav");
     ensure!(body.len() >= 44 && &body[0..4] == b"RIFF" && &body[8..12] == b"WAVE", "TTS response is not a WAV file");
     Ok(body.to_vec())
@@ -354,6 +355,8 @@ mod tests {
         chunked.extend(b"0\r\n\r\n");
         assert_eq!(parse_response(&chunked).unwrap(), audio);
         assert!(parse_response(&chunked[..chunked.len() - 5]).is_err(), "missing final chunk is rejected");
+        let oversized_chunk = format!("1\r\nx\r\n{:x}\r\n", usize::MAX);
+        assert!(dechunk(oversized_chunk.as_bytes()).is_err());
         let html = b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n<html>";
         assert!(parse_response(html).is_err());
     }

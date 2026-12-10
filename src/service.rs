@@ -36,12 +36,33 @@ fn codex_session(operation: &Operation) -> Option<&str> {
     }
 }
 
+/// Operations that are Codex-specific and never allowed on Antigravity ACP sessions.
+fn acp_disallowed(operation: &Operation) -> Option<&str> {
+    use Operation::*;
+    match operation {
+        Takeover { id, .. } | Sandbox { id, .. } | SetSubagentLimit { id, .. }
+        | SetContextWindow { id, .. } | Goal { id, .. } | QueuePrompt { id, .. }
+        | CancelQueued { id, .. } | ResumeQueue { id } | StopBackground { id, .. }
+        | UploadFile { id, .. } | UploadImage { id, .. } | SelectTargets { id, .. }
+        | ChangeTargets { id, .. } | ApplySessionPromptSettings { id, .. }
+        | SessionPromptSettings { id } | RegisterSessionSshTarget { id, .. }
+        | BindMessageFileHost { id, .. } | RefreshMessageFile { id, .. } => Some(id),
+        PluginSettings { id: Some(id) } | SavePluginSettings { id: Some(id), .. } => Some(id),
+        _ => None,
+    }
+}
+
 pub(crate) async fn dispatch(app: &App, operation: Operation) -> Result<Response> {
     use Operation::*;
     if let Some(id) = codex_session(&operation)
         && app.manager.store.get(id).is_ok_and(|session| session.terminal.is_some())
     {
         anyhow::bail!("Terminal sessions accept input only through their terminal view");
+    }
+    if let Some(id) = acp_disallowed(&operation)
+        && app.manager.store.get(id).is_ok_and(|session| session.acp.is_some())
+    {
+        anyhow::bail!("This operation is not supported for Antigravity ACP sessions");
     }
     let value = match operation {
         BugReports { before } => return Ok(Response::BugReports(crate::bug_reports::list(&app.manager.store, before)?)),
@@ -51,7 +72,12 @@ pub(crate) async fn dispatch(app: &App, operation: Operation) -> Result<Response
         TestPush { device_id } => crate::notifications::test(&app.manager.store, &device_id).await?,
         ProjectGit => return Ok(Response::ProjectGit(app.manager.project_git.snapshot(&app.manager, &app.orchestrator).await?)),
         Sessions => return Ok(Response::Sessions(list(app).await?)),
-        Detail { id } => return Ok(Response::Detail(detail(app, id).await?)),
+        Detail { id } => {
+            if app.manager.store.get(&id).is_ok_and(|s| s.acp.is_some()) {
+                return Ok(Response::Detail(crate::acp::detail(&app.manager, &id).await?));
+            }
+            return Ok(Response::Detail(detail(app, id).await?));
+        }
         Events { id, after } => return Ok(Response::Events(app.manager.store.events(&id, after)?)),
         Conversation { id, older } => {
             let manager = app.manager.clone();
@@ -118,7 +144,14 @@ pub(crate) async fn dispatch(app: &App, operation: Operation) -> Result<Response
         }
         HostSession { input } => return Ok(Response::Session(host_session(app, input).await?)),
         ExternalSession { input } => return Ok(Response::Session(create(app, input).await?)),
-        Connect { id } => connect(app, id).await?,
+        Connect { id } => {
+            if app.manager.store.get(&id).is_ok_and(|s| s.acp.is_some()) {
+                crate::acp::connect(app, &id).await?;
+                json!({"ok":true})
+            } else {
+                connect(app, id).await?
+            }
+        }
         Takeover { id, expected_daemon, expected_threads } => {
             app.orchestrator.takeover(&id, &expected_daemon, &expected_threads).await?;
             json!({"ok":true})
@@ -140,26 +173,52 @@ pub(crate) async fn dispatch(app: &App, operation: Operation) -> Result<Response
             json!({"ok":true})
         }
         Archive { id, archived } => {
-            let terminal = app.manager.store.get(&id)?.terminal.is_some();
-            if archived && terminal {
-                crate::terminal::stop(app, &id).await?;
+            let session = app.manager.store.get(&id)?;
+            if session.acp.is_some() {
+                crate::acp::archive(&app.manager, &id, archived).await?
+            } else {
+                let terminal = session.terminal.is_some();
+                if archived && terminal {
+                    crate::terminal::stop(app, &id).await?;
+                }
+                let result = archive(app, id.clone(), ArchiveChoice { archived }).await?;
+                if !archived && terminal {
+                    // Restoring does not start agy; the next poll reports the real state.
+                    app.manager.store.terminal_state(&id, "missing", None)?;
+                }
+                result
             }
-            let result = archive(app, id.clone(), ArchiveChoice { archived }).await?;
-            if !archived && terminal {
-                // Restoring does not start agy; the next poll reports the real state.
-                app.manager.store.terminal_state(&id, "missing", None)?;
-            }
-            result
         }
+        CreateAcpSession { input } => return Ok(Response::Session(crate::acp::create(app, input).await?)),
+        SetAcpMode { id, mode } => crate::acp::set_mode(&app.manager, &id, &mode).await?,
+        SetAcpSkipPermissions { id, skip_permissions } => crate::acp::set_skip_permissions(app, &id, skip_permissions).await?,
         CreateTerminalSession { input } => return Ok(Response::Session(crate::terminal::create(app, input).await?)),
         RestartTerminalSession { id, fresh } => crate::terminal::restart(app, &id, fresh).await?,
         Sandbox { id, input } => change_sandbox(app, id, input).await?,
-        Models { id } => models(app, id).await?,
-        Model { id, input } => change_model(app, id, input).await?,
+        Models { id } => {
+            if app.manager.store.get(&id).is_ok_and(|s| s.acp.is_some()) {
+                crate::acp::models(&app.manager, &id).await?
+            } else {
+                models(app, id).await?
+            }
+        }
+        Model { id, input } => {
+            if app.manager.store.get(&id).is_ok_and(|s| s.acp.is_some()) {
+                crate::acp::set_model(&app.manager, &id, input).await?
+            } else {
+                change_model(app, id, input).await?
+            }
+        }
         SetSubagentLimit { id, limit } => app.orchestrator.set_subagent_limit(&id, limit).await?,
         SetContextWindow { id, window } => app.orchestrator.set_context_window(&id, window).await?,
         Goal { id, input } => change_goal(app, id, input).await?,
-        Prompt { id, text } => app.manager.prompt(&id, &text).await?,
+        Prompt { id, text } => {
+            if app.manager.store.get(&id).is_ok_and(|s| s.acp.is_some()) {
+                crate::acp::prompt(&app.manager, &id, &text).await?
+            } else {
+                app.manager.prompt(&id, &text).await?
+            }
+        }
         QueuePrompt { id, text } => app.manager.queue_prompt(&id, &text).await?,
         CancelQueued { id, queued_id } => app.manager.cancel_queued(&id, &queued_id).await?,
         ResumeQueue { id } => app.manager.resume_queue(&id).await?,
@@ -185,17 +244,27 @@ pub(crate) async fn dispatch(app: &App, operation: Operation) -> Result<Response
         UploadImage { id, bytes } => {
             json!({"path":app.orchestrator.upload_image(&id, &bytes).await?})
         }
-        Interrupt { id } => interrupt(app, id).await?,
+        Interrupt { id } => {
+            if app.manager.store.get(&id).is_ok_and(|s| s.acp.is_some()) {
+                crate::acp::interrupt(&app.manager, &id).await?
+            } else {
+                interrupt(app, id).await?
+            }
+        }
         Answer { id, key, result } => {
-            answer(
-                app,
-                id,
-                self::Answer {
-                    key,
-                    result: result.0,
-                },
-            )
-            .await?
+            if app.manager.store.get(&id).is_ok_and(|s| s.acp.is_some()) {
+                crate::acp::answer(&app.manager, &id, &key, result.0).await?
+            } else {
+                answer(
+                    app,
+                    id,
+                    self::Answer {
+                        key,
+                        result: result.0,
+                    },
+                )
+                .await?
+            }
         }
         Environments => return Ok(Response::Environments(environments(app).await?)),
         Targets => targets(app).await?,
@@ -224,6 +293,10 @@ pub(crate) async fn dispatch(app: &App, operation: Operation) -> Result<Response
             return Ok(Response::Environment(environment_create(app, input).await?));
         }
         StartEnvironment { id } => environment_start(app, id).await?,
+        RefreshAntigravityUsage { id } => {
+            app.manager.acp.refresh_usage(app, &id).await?;
+            json!({"accepted":true})
+        }
         UpdateEnvironment { id, config, refresh_pin } => {
             return Ok(Response::Environment(app.orchestrator.configure(&id, &config, refresh_pin).await?));
         }
@@ -433,6 +506,67 @@ mod tests {
         assert_eq!(service.manager.store.list()?.len(), 1);
         Ok(())
     }
+
+    #[tokio::test]
+    async fn acp_sessions_reject_codex_only_operations() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let service = crate::Service::open(crate::Config {
+            stt: None,
+            tts: None,
+            data_dir: root.path().join("state"),
+            host_workspace: None,
+            codex_home: None,
+            vm_image: None,
+        })?;
+        let session = service
+            .manager
+            .store
+            .create_acp_session("ACP", "vm-1", "/workspace", Some("plan"), false, &[])?;
+        let id = session.id;
+        for op in [
+            Operation::Goal {
+                id: id.clone(),
+                input: demodex_protocol::GoalAction {
+                    action: "start".into(),
+                    objective: Some("loop".into()),
+                    token_budget: None,
+                },
+            },
+            Operation::QueuePrompt {
+                id: id.clone(),
+                text: "queued".into(),
+            },
+            Operation::Sandbox {
+                id: id.clone(),
+                input: SandboxChoice {
+                    sandbox: Some(demodex_protocol::Sandbox::ReadOnly),
+                },
+            },
+            Operation::ApplySessionPromptSettings {
+                id: id.clone(),
+                include_project: Some(false),
+            },
+            Operation::SelectTargets {
+                id: id.clone(),
+                input: SelectTargets { targets: vec![] },
+            },
+        ] {
+            let err = service
+                .call(&uuid::Uuid::new_v4().to_string(), op)
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("Antigravity ACP"),
+                "unexpected error: {err:#}"
+            );
+        }
+        let Response::Detail(detail) = service.call("", Operation::Detail { id: id.clone() }).await? else {
+            panic!("expected Detail");
+        };
+        assert!(detail.session.acp.is_some());
+        assert_eq!(detail.controls["acp"]["mode"], "plan");
+        Ok(())
+    }
 }
 
 async fn list(app: &App) -> Result<Vec<store::Session>> {
@@ -602,6 +736,7 @@ async fn runtime_status(app: &App) -> Result<Value> {
     }
     status["restart_blockers"] = json!({"active_sessions":active,"active_goals":goals,"queued_messages":queued,"pending_decisions":pending,"background_terminals":background,"unavailable_sessions":unknown});
     status["background_terminals"] = json!(counts);
+    status["antigravity_usage"] = app.manager.acp.usage_snapshot().await;
     Ok(status)
 }
 async fn runtime_start(app: &App) -> Result<Value> {

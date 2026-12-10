@@ -86,6 +86,9 @@ impl Store {
                error TEXT, created INTEGER NOT NULL DEFAULT (unixepoch()));
              CREATE TABLE IF NOT EXISTS ssh_targets (id TEXT PRIMARY KEY, config TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS runtime_features (name TEXT PRIMARY KEY, enabled INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS matrix_rooms (
+               server TEXT NOT NULL, name TEXT NOT NULL, alias TEXT NOT NULL, room_id TEXT,
+               PRIMARY KEY(server,name), UNIQUE(server,alias), UNIQUE(server,room_id));
              CREATE TABLE IF NOT EXISTS session_ssh_targets (target_id TEXT PRIMARY KEY REFERENCES ssh_targets(id) ON DELETE CASCADE, session_id TEXT NOT NULL REFERENCES sessions(id));
              CREATE TABLE IF NOT EXISTS containers (id TEXT PRIMARY KEY, name TEXT NOT NULL, image TEXT NOT NULL, memory_mib INTEGER NOT NULL, cpus INTEGER NOT NULL, status TEXT NOT NULL, error TEXT, engine TEXT NOT NULL DEFAULT 'docker');
              CREATE TABLE IF NOT EXISTS execution_targets (id TEXT PRIMARY KEY, name TEXT NOT NULL, url TEXT NOT NULL, cwd TEXT NOT NULL);
@@ -114,6 +117,12 @@ impl Store {
                session_id TEXT PRIMARY KEY REFERENCES sessions(id),
                environment_id TEXT NOT NULL,
                cwd TEXT NOT NULL, state TEXT NOT NULL, exit_status INTEGER, conversation TEXT, started_at TEXT);
+             CREATE TABLE IF NOT EXISTS acp_sessions (
+               session_id TEXT PRIMARY KEY REFERENCES sessions(id),
+               environment_id TEXT NOT NULL,
+               cwd TEXT NOT NULL, acp_session_id TEXT, model TEXT, mode TEXT,
+               skip_permissions INTEGER NOT NULL DEFAULT 0,
+               mcp_servers TEXT NOT NULL DEFAULT '[]');
              CREATE TABLE IF NOT EXISTS host_sessions (
                session_id TEXT PRIMARY KEY REFERENCES sessions(id));
              CREATE TABLE IF NOT EXISTS session_settings (
@@ -169,6 +178,12 @@ impl Store {
         }
         if !terminal_columns.iter().any(|column| column == "activity") {
             connection.execute("ALTER TABLE terminal_sessions ADD COLUMN activity TEXT", [])?;
+        }
+        let acp_columns = connection.prepare("PRAGMA table_info(acp_sessions)")?
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if !acp_columns.iter().any(|column| column == "skip_permissions") {
+            connection.execute("ALTER TABLE acp_sessions ADD COLUMN skip_permissions INTEGER NOT NULL DEFAULT 0", [])?;
         }
         if !environment_columns.iter().any(|column| column == "pin") {
             connection.execute("ALTER TABLE environments ADD COLUMN pin TEXT", [])?;
@@ -542,6 +557,33 @@ impl Store {
                 terminals.insert(id, terminal);
             }
         }
+        let mut acps = std::collections::HashMap::new();
+        {
+            let mut query = db.prepare("SELECT session_id,environment_id,cwd,acp_session_id,model,mode,skip_permissions,mcp_servers FROM acp_sessions")?;
+            for row in query.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                    r.get::<_, bool>(6)?,
+                    r.get::<_, String>(7)?,
+                ))
+            })? {
+                let (id, environment_id, cwd, acp_session_id, model, mode, skip_permissions, mcp_servers) = row?;
+                acps.insert(id, demodex_protocol::AcpSession {
+                    environment_id,
+                    cwd,
+                    acp_session_id,
+                    model,
+                    mode,
+                    skip_permissions,
+                    mcp_servers: serde_json::from_str(&mcp_servers)?,
+                });
+            }
+        }
         rows.map(|row| {
             let (
                 id,
@@ -583,6 +625,7 @@ impl Store {
                     .transpose()?,
                 presentation: serde_json::from_str(&presentation)?,
                 terminal: terminals.remove(&id),
+                acp: acps.remove(&id),
                 id,
             })
         })
@@ -666,6 +709,79 @@ impl Store {
             "UPDATE terminal_sessions SET conversation=?2 WHERE session_id=?1 AND conversation IS NOT ?2",
             params![id, conversation],
         )? > 0)
+    }
+
+    pub fn create_acp_session(
+        &self,
+        name: &str,
+        environment_id: &str,
+        cwd: &str,
+        mode: Option<&str>,
+        skip_permissions: bool,
+        mcp_servers: &[demodex_protocol::AcpMcpServer],
+    ) -> Result<Session> {
+        let session = self.create(name, crate::acp::ENDPOINT, &[], None)?;
+        self.lock()?.execute(
+            "INSERT INTO acp_sessions(session_id,environment_id,cwd,mode,skip_permissions,mcp_servers) VALUES(?1,?2,?3,?4,?5,?6)",
+            params![session.id, environment_id, cwd, mode, skip_permissions, serde_json::to_string(mcp_servers)?],
+        )?;
+        self.get(&session.id)
+    }
+
+    /// Non-archived ACP sessions bound to a VM.
+    pub fn active_acp_sessions(&self, environment_id: &str) -> Result<i64> {
+        Ok(self.lock()?.query_row(
+            "SELECT COUNT(*) FROM acp_sessions WHERE environment_id=?1 AND session_id NOT IN (SELECT session_id FROM session_archive)",
+            [environment_id],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Group ACP sessions by VM and working directory in the session list.
+    pub fn set_acp_presentation(&self, id: &str, environment_id: &str, cwd: &str) -> Result<()> {
+        let mut presentation = self.get(id)?.presentation;
+        presentation.context = Some(demodex_protocol::UserVisibleContext {
+            environment_id: format!("vm-{environment_id}"),
+            path: cwd.into(),
+        });
+        presentation.icon = "◈".into();
+        self.lock()?.execute(
+            "UPDATE session_presentation SET value=?2 WHERE session_id=?1",
+            params![id, serde_json::to_string(&presentation)?],
+        )?;
+        Ok(())
+    }
+
+    pub fn acp_session_id(&self, id: &str, acp_session_id: &str) -> Result<()> {
+        self.lock()?.execute(
+            "UPDATE acp_sessions SET acp_session_id=?2 WHERE session_id=?1",
+            params![id, acp_session_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn acp_model(&self, id: &str, model: Option<&str>) -> Result<()> {
+        self.lock()?.execute(
+            "UPDATE acp_sessions SET model=?2 WHERE session_id=?1",
+            params![id, model],
+        )?;
+        Ok(())
+    }
+
+    pub fn acp_mode(&self, id: &str, mode: Option<&str>) -> Result<()> {
+        self.lock()?.execute(
+            "UPDATE acp_sessions SET mode=?2 WHERE session_id=?1",
+            params![id, mode],
+        )?;
+        Ok(())
+    }
+
+    pub fn acp_skip_permissions(&self, id: &str, skip_permissions: bool) -> Result<()> {
+        self.lock()?.execute(
+            "UPDATE acp_sessions SET skip_permissions=?2 WHERE session_id=?1",
+            params![id, skip_permissions],
+        )?;
+        Ok(())
     }
 
     pub fn context_usage(&self, id: &str, usage: &Value) -> Result<()> {

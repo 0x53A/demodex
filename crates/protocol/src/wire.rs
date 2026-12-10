@@ -50,6 +50,33 @@ pub struct Session {
     /// These have no Codex thread and accept no prompts or model controls.
     #[serde(default)]
     pub terminal: Option<TerminalSession>,
+    /// Present for Antigravity ACP sessions (`agy acp` in a VM over stdio).
+    /// These are human-driven ACP sessions with no Codex app-server.
+    #[serde(default)]
+    pub acp: Option<AcpSession>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct AcpSession {
+    pub environment_id: String,
+    pub cwd: String,
+    /// ACP session ID persisted by `agy` in the VM for `session/resume`.
+    pub acp_session_id: Option<String>,
+    pub model: Option<String>,
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub skip_permissions: bool,
+    #[serde(default)]
+    pub mcp_servers: Vec<AcpMcpServer>,
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, WormholeTransmaterializable)]
+#[serde(deny_unknown_fields, default)]
+pub struct AcpMcpServer {
+    pub name: String,
+    /// `"stdio"` (command in the VM) or `"http"` (HTTP MCP endpoint URL).
+    pub transport: String,
+    /// Executable/command for `"stdio"`, or URL for `"http"`.
+    pub target: String,
+    pub args: Vec<String>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct TerminalSession {
@@ -285,7 +312,8 @@ impl Response {
             | Operation::ExternalSession { .. }
             | Operation::HostSession { .. }
             | Operation::EnvironmentSession { .. }
-            | Operation::CreateTerminalSession { .. } => Self::Session(serde_json::from_value(value)?),
+            | Operation::CreateTerminalSession { .. }
+            | Operation::CreateAcpSession { .. } => Self::Session(serde_json::from_value(value)?),
             Operation::Detail { .. } => Self::Detail(serde_json::from_value(value)?),
             Operation::Conversation { .. } => Self::Conversation(serde_json::from_value(value)?),
             Operation::Events { .. } => Self::Events(serde_json::from_value(value)?),
@@ -526,6 +554,9 @@ pub enum Operation {
     StartEnvironment {
         id: String,
     },
+    RefreshAntigravityUsage {
+        id: String,
+    },
     StopEnvironment {
         id: String,
     },
@@ -534,6 +565,20 @@ pub enum Operation {
     },
     DeleteEnvironment {
         id: String,
+    },
+    /// Create an Antigravity ACP session (`agy acp`) in a running VM.
+    CreateAcpSession {
+        input: NewAcpSession,
+    },
+    /// Change the active ACP execution mode (e.g. `default`, `accept-edits`, `plan`).
+    SetAcpMode {
+        id: String,
+        mode: String,
+    },
+    /// Toggle `--dangerously-skip-permissions` for an idle ACP session (restarts `agy acp` and resumes).
+    SetAcpSkipPermissions {
+        id: String,
+        skip_permissions: bool,
     },
     /// Create a terminal-backed Antigravity CLI session in a running VM.
     CreateTerminalSession {
@@ -636,6 +681,18 @@ pub struct NewTerminalSession {
     pub environment_id: String,
     /// Existing absolute directory inside the VM.
     pub cwd: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, WormholeTransmaterializable)]
+#[serde(default)]
+pub struct NewAcpSession {
+    pub name: String,
+    pub environment_id: String,
+    /// Existing absolute directory inside the VM.
+    pub cwd: String,
+    pub mode: Option<String>,
+    pub skip_permissions: bool,
+    pub mcp_servers: Vec<AcpMcpServer>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, WormholeTransmaterializable)]

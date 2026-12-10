@@ -86,6 +86,15 @@ impl Config {
         {
             crate::targets::validate_cwd(path)?;
         }
+        if let Some(path) = &self.identity_file {
+            ensure!(!path.chars().any(char::is_control), "SSH identity path contains a control character");
+        }
+        if let Some(path) = &self.known_hosts_file {
+            ensure!(
+                !path.chars().any(|ch| ch.is_control() || matches!(ch, '"' | '\\' | '%' | '$')),
+                "SSH known-hosts path contains a character interpreted by OpenSSH"
+            );
+        }
         Ok(())
     }
     pub async fn probe(&self) -> Result<Value> {
@@ -122,10 +131,7 @@ impl Config {
             c.args(["-i", path, "-o", "IdentitiesOnly=yes"]);
         }
         if let Some(path) = &self.known_hosts_file {
-            c.arg("-o").arg(format!(
-                "UserKnownHostsFile=\"{}\"",
-                path.replace('\\', "\\\\").replace('"', "\\\"")
-            ));
+            c.arg("-o").arg(format!("UserKnownHostsFile=\"{path}\""));
         }
         c.stdin(Stdio::piped())
             .stdout(Stdio::piped())

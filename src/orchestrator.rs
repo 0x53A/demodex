@@ -1623,6 +1623,10 @@ impl Orchestrator {
     }
     /// SSH command into a fully started VM as `worker`; append the remote command.
     pub(crate) async fn guest_command(&self, id: &str, tty: bool) -> Result<Command> {
+        self.guest_command_with_forward(id, tty, None).await
+    }
+
+    pub(crate) async fn guest_command_with_forward(&self, id: &str, tty: bool, forward: Option<&str>) -> Result<Command> {
         let port = {
             let machines = self.machines.lock().await;
             let machine = machines.get(id).filter(|m| m.target.is_some()).context("the VM is not running; start it from Environments")?;
@@ -1631,6 +1635,9 @@ impl Orchestrator {
         let mut command = self.ssh_base(id, port);
         if tty {
             command.arg("-tt");
+        }
+        if let Some(forward) = forward {
+            command.args(["-o", "ExitOnForwardFailure=yes", "-R", forward]);
         }
         command.arg("worker@127.0.0.1");
         Ok(command)
@@ -1695,7 +1702,8 @@ impl Orchestrator {
         let environment = self.manager.store.environment(id)?;
         ensure!(self.manager.store.environment_users(id)?.is_empty(),
             "Detach executors from every session before deleting this VM");
-        ensure!(self.manager.store.active_terminal_sessions(id)? == 0,
+        ensure!(self.manager.store.active_terminal_sessions(id)? == 0
+            && self.manager.store.active_acp_sessions(id)? == 0,
             "Archive the Antigravity sessions in this VM before deleting it");
         ensure!(environment.status == "stopped" && !self.machines.lock().await.contains_key(id)
             && jobs.get(id).is_none_or(|job| job.is_finished()),

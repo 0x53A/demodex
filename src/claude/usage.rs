@@ -43,15 +43,19 @@ impl Claude {
         {
             return entry.value.clone();
         }
-        let fetched = tokio::time::timeout(Duration::from_secs(5), async {
-            let access = self.access().await?;
-            let response = anthropic_headers(
-                self.client.get(format!("{}/api/oauth/usage", self.api)), &access, false,
-            ).send().await?;
-            // Never forward provider bodies or request errors containing URLs/tokens.
-            ensure!(response.status().is_success(), "Claude usage request failed (HTTP {})", response.status().as_u16());
-            snapshot(&read_json(response, 64 * 1024).await?)
-        }).await;
+        // A refresh can rotate credentials. Let access finish and save them
+        // before starting the deadline for the quota request.
+        let fetched = match self.access().await {
+            Ok(access) => tokio::time::timeout(Duration::from_secs(5), async {
+                let response = anthropic_headers(
+                    self.client.get(format!("{}/api/oauth/usage", self.api)), &access, false,
+                ).send().await?;
+                // Never forward provider bodies or request errors containing URLs/tokens.
+                ensure!(response.status().is_success(), "Claude usage request failed (HTTP {})", response.status().as_u16());
+                snapshot(&read_json(response, 64 * 1024).await?)
+            }).await,
+            Err(error) => Ok(Err(error)),
+        };
         let state = self.state.lock().await;
         if state.generation != generation {
             *cache = None;

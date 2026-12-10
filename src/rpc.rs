@@ -72,6 +72,10 @@ impl Drop for Rpc {
 }
 
 impl Rpc {
+    pub(crate) async fn closed(&self) {
+        self.out.closed().await;
+    }
+
     pub fn close(&self) {
         self.task.abort();
         for (_, sender) in self.pending.lock().unwrap().drain() {
@@ -143,7 +147,7 @@ impl Rpc {
                                         if let Some(id) = message["id"].as_u64() {
                                             let waiter = waiters.lock().unwrap().remove(&id);
                                             if let Some(waiter) = waiter {
-                                                let reply = if let Some(error)=message.get("error") { Err(anyhow::Error::new(RemoteError(error.clone()))) }
+                                                let reply = if let Some(error)=message.get("error").filter(|value| !value.is_null()) { Err(anyhow::Error::new(RemoteError(error.clone()))) }
                                                     else { Ok(message["result"].clone()) };
                                                 let _ = waiter.send(reply);
                                             }

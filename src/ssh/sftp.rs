@@ -263,9 +263,11 @@ impl Sftp {
                 json!({"dataBase64":base64::engine::general_purpose::STANDARD.encode(self.read(&path).await?)}),
             ),
             "fs/writeFile" => {
+                let data = string(p, "dataBase64")?;
+                ensure!(data.len() <= LIMIT.div_ceil(3) * 4, "SFTP write exceeds 32 MiB");
                 self.write(
                     &path,
-                    &base64::engine::general_purpose::STANDARD.decode(string(p, "dataBase64")?)?,
+                    &base64::engine::general_purpose::STANDARD.decode(data)?,
                     false,
                 )
                 .await?;

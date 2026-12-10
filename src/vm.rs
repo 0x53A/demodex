@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
+    time::Duration,
 };
 use tokio::process::Command;
 
@@ -222,8 +223,8 @@ pub async fn execute(args: Args) -> Result<()> {
                     _=terminate.recv()=>{let _=child.kill().await;break;}
                     accepted=control.accept()=>{
                         let Ok((stream, _)) = accepted else { continue };
-                        let reply = match hot_add(&directory, &sockets, stream, next, slot, &mut helpers).await {
-                            Ok(()) => { next += 1; slot += 1; continue; }
+                        let reply = match hot_add(&directory, &sockets, stream, &mut next, &mut slot, &mut helpers).await {
+                            Ok(()) => continue,
                             Err(error) => error,
                         };
                         eprintln!("share hot-add failed: {reply:#}");
@@ -278,21 +279,33 @@ async fn hot_add(
     directory: &Path,
     sockets: &SocketDir,
     stream: tokio::net::UnixStream,
-    index: usize,
-    slot: usize,
+    next: &mut usize,
+    next_slot: &mut usize,
     helpers: &mut Vec<tokio::process::Child>,
 ) -> Result<()> {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     let (read, mut write) = stream.into_split();
     let mut line = String::new();
-    BufReader::new(read.take(64 * 1024)).read_line(&mut line).await?;
+    let mut reader = BufReader::new(read.take(64 * 1024));
+    tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line))
+        .await.context("reading share hot-add request timed out")??;
+    let (index, slot) = (*next, *next_slot);
     let result = async {
         let request: AddShare = serde_json::from_str(&line)?;
         ensure!(slot < HOTPLUG_PORTS, "no free hot-plug slot; restart the VM to apply further shares");
         let share = Share { host: request.host, writable: request.writable };
-        let mut helper = virtiofsd(directory, index, &share).await?;
-        let added = async {
-            let mut qmp = Qmp::connect(&sockets.join("qmp.sock")).await?;
+        let helper = virtiofsd(directory, index, &share).await?;
+        let mut qmp = tokio::time::timeout(
+            Duration::from_secs(5),
+            Qmp::connect(&sockets.join("qmp.sock")),
+        )
+        .await.context("opening QEMU control socket timed out")??;
+        // Once QMP can see a socket, an I/O failure may leave an attachment
+        // behind. Keep its helper and reserve its IDs until the VM stops.
+        helpers.push(helper);
+        *next += 1;
+        *next_slot += 1;
+        tokio::time::timeout(Duration::from_secs(10), async {
             qmp.execute(serde_json::json!({"execute":"chardev-add","arguments":{"id":format!("fs{index}"),
                 "backend":{"type":"socket","data":{"addr":{"type":"unix","data":{"path":format!("fs-{index}.sock")}},"server":false}}}}))
                 .await?;
@@ -303,13 +316,8 @@ async fn hot_add(
                 let _ = qmp.execute(serde_json::json!({"execute":"chardev-remove","arguments":{"id":format!("fs{index}")}})).await;
             }
             device
-        }
-        .await;
-        if let Err(error) = added {
-            let _ = helper.kill().await;
-            return Err(error);
-        }
-        helpers.push(helper);
+        })
+        .await.context("QEMU share attachment timed out; attachment status is unknown")??;
         Ok(format!("demodex{index}"))
     }
     .await;
@@ -317,7 +325,8 @@ async fn hot_add(
         Ok(tag) => serde_json::json!({"tag": tag}),
         Err(error) => serde_json::json!({"error": format!("{error:#}")}),
     };
-    write.write_all(format!("{reply}\n").as_bytes()).await?;
+    tokio::time::timeout(Duration::from_secs(5), write.write_all(format!("{reply}\n").as_bytes()))
+        .await.context("writing share hot-add reply timed out")??;
     result.map(|_| ())
 }
 

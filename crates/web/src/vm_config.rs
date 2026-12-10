@@ -13,7 +13,7 @@ pub struct EditorProps {
     pub disabled: bool,
 }
 
-fn shares_text(shares: &[FolderShare]) -> String {
+pub(super) fn shares_text(shares: &[FolderShare]) -> String {
     shares
         .iter()
         .map(|s| format!("{} -> {}{}", s.host, s.guest, if s.writable { "" } else { " :ro" }))
@@ -22,7 +22,7 @@ fn shares_text(shares: &[FolderShare]) -> String {
 }
 
 /// One share per line: `HOST -> GUEST`, with ` :ro` for read-only.
-fn parse_shares(text: &str) -> Result<Vec<FolderShare>, String> {
+pub(super) fn parse_shares(text: &str) -> Result<Vec<FolderShare>, String> {
     text.lines()
         .map(str::trim)
         .filter(|line| !line.is_empty())
@@ -35,6 +35,20 @@ fn parse_shares(text: &str) -> Result<Vec<FolderShare>, String> {
             Ok(FolderShare { host: host.trim().into(), guest: guest.trim().into(), writable })
         })
         .collect()
+}
+
+pub(super) fn share_input(
+    value: String,
+    disabled: bool,
+    oninput: Callback<InputEvent>,
+    error: Option<&str>,
+) -> Html {
+    html! {<>
+        <label>{"Folder shares (one per line: HOST -> GUEST, append :ro for read-only)"}
+            <textarea rows="2" {disabled} {value} placeholder="/home/you/src/project -> /home/worker/src/project" {oninput} spellcheck="false" autocapitalize="off"/>
+        </label>
+        {error.map(|message| html! {<p class="error">{message.to_owned()}</p>}).unwrap_or_default()}
+    </>}
 }
 
 #[function_component]
@@ -114,9 +128,7 @@ pub fn Editor(props: &EditorProps) -> Html {
             <input type="text" disabled={props.disabled} value={config.nixpkgs.clone()} placeholder="Host nixpkgs (default), e.g. github:NixOS/nixpkgs/nixos-unstable" oninput={on_nixpkgs} spellcheck="false" autocapitalize="off"/></label>
         {checkbox("Host store as read-only binary cache (every host store path becomes readable in the VM)", config.host_cache, |c, v| c.host_cache = v)}
         {checkbox("Secret Service keyring, auto-unlocked (needed for Antigravity CLI sign-in)", config.keyring, |c, v| c.keyring = v)}
-        <label>{"Folder shares (one per line: HOST -> GUEST, append :ro for read-only)"}
-            <textarea rows="2" disabled={props.disabled} value={(*shares).clone()} placeholder="/home/you/src/project -> /home/worker/src/project" oninput={on_shares} spellcheck="false" autocapitalize="off"/></label>
-        {if share_error.is_empty() { Html::default() } else { html! {<p class="error">{(*share_error).clone()}</p>} }}
+        {share_input((*shares).clone(), props.disabled, on_shares, (!share_error.is_empty()).then_some(share_error.as_str()))}
         <p class="muted">{"Packages are built on the host from the VM's own nixpkgs pin. Shares are writable from the VM unless marked :ro."}</p>
     </div>}
 }

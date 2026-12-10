@@ -53,6 +53,101 @@ VMs can declare extra nixpkgs packages (built on the host from the VM's own nixp
 
 A VM with the *Antigravity CLI* preset (and Internet access) can host Antigravity CLI sessions: Demodex starts `agy` in a tmux session inside the VM and shows its terminal in the web UI. You drive it yourself; Demodex never sends input on its own, in line with Google's terms for consumer Antigravity accounts. Sign in once per VM through the CLI's SSH login flow (open the listed link, paste the code); the login is shared by all sessions in that VM.
 
+### Shared Matrix rooms
+
+Run one local [Tuwunel](https://github.com/matrix-construct/tuwunel) homeserver per
+Demodex instance. Use a stable `server_name`, bind the client API to a private
+Unix socket, disable federation and encryption, and provision one ordinary local
+account for yourself. Give the Demodex service user access to the socket.
+
+For Tuwunel 2.1, the relevant configuration is:
+
+```toml
+[global]
+server_name = "matrix.example"
+database_path = "/var/lib/tuwunel"
+appservice_dir = "/etc/tuwunel/appservices"
+
+[global.http.listen]
+unix_socket_path = "/run/tuwunel/matrix.sock"
+unix_socket_perms = 660
+
+[global.federation]
+enable = false
+
+[global.encryption]
+allow = false
+```
+
+Register a Matrix application service in Tuwunel's appservice directory. Replace
+`matrix.example` with your homeserver name in both regexes and use distinct
+random tokens.
+
+```yaml
+id: demodex
+url: null
+as_token: REPLACE_WITH_RANDOM_APPSERVICE_TOKEN
+hs_token: REPLACE_WITH_RANDOM_HOMESERVER_TOKEN
+sender_localpart: demodex
+rate_limited: false
+namespaces:
+  users:
+    - exclusive: true
+      regex: '^@demodex_[0-9a-f]{32}:matrix\.example$'
+  aliases:
+    - exclusive: true
+      regex: '^#demodex_[0-9a-f]{32}:matrix\.example$'
+  rooms: []
+```
+
+Give Demodex a copy of the appservice token and a dedicated Matrix access token
+issued to your local account. Keep both token files owner-readable only.
+Use `demodex --matrix-config /path/to/matrix.json` or set
+`services.demodex.matrixConfig` to that path.
+
+```json
+{
+  "socket": "/run/tuwunel/matrix.sock",
+  "server_name": "matrix.example",
+  "appservice_token_file": "/path/to/appservice-token",
+  "human_user": "@lukas:matrix.example",
+  "human_token_file": "/path/to/human-token"
+}
+```
+
+For a Matrix client on another machine, start a loopback-only SSH forward to
+the socket. Point the Matrix client at `http://127.0.0.1:4784` while SSH is open.
+Use an SSH account with permission to connect to the socket.
+
+```sh
+ssh -NT -o ExitOnForwardFailure=yes \
+  -L 127.0.0.1:4784:/run/tuwunel/matrix.sock lukas@nixos
+```
+
+For Demodex on another host, OpenSSH can also forward Unix socket to Unix socket.
+Set `socket` in Demodex's configuration to the local end of that forward.
+
+For phone access over Tailscale, a separate TCP-to-Unix proxy can listen on
+the homeserver host's Tailscale IP. Enter that IP and proxy port as the custom
+homeserver in a Matrix app that accepts HTTP URLs. Keep Demodex pointed at the
+Unix socket.
+
+New GPT and Claude threads get the `demodex.matrix_*` tools. Existing Codex
+threads retain the tools saved at creation. Antigravity ACP sessions get the
+`demodex-matrix` CLI on connect, through a private socket forwarded over the
+session's SSH connection. For example, run
+`demodex-matrix create_room '{"room":"spec-review"}'` and
+`demodex-matrix post '{"room":"spec-review","text":"Ready to review."}'`.
+Use `list_rooms` to find rooms and pass the cursor from `history` to `wait`.
+`wait` takes `timeout_secs` (1–3600) and optional `sender` and `contains` filters.
+Posts support CommonMark formatting in Matrix clients. History and wait return
+the original text. The JSON-encoded message content can use up to 60 KiB.
+
+Every session can use every managed room, including history from before it first
+used the room. Each session has a stable Matrix sender. Your configured account
+joins each new room automatically and can read and post from your Matrix client.
+Message delivery runs only while a session explicitly reads or waits.
+
 ## Development and Contribution
 
 It works for me, my next planned steps are probably improving the multi-executor workflow and adding tools to copy files and folders between executors.

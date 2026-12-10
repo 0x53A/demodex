@@ -16,7 +16,7 @@ demodex-protocol = { version = "0.1.0", path = "crates/protocol" }
 futures-util = "0.3.34"
 ractor = "0.15"
 ractor_wormhole = { git = "https://github.com/0x53A/ractor-wormhole", rev = "766f4ed4b7fe5e411ea2ad2ca7b7cefbd372d917", version = "0.1.0", features = ["serde"] }
-rusqlite = { version = "0.40.2", features = ["bundled"] }
+rusqlite = { version = "0.40.2", features = ["bundled", "hooks"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
 sha2 = "0.11.0"
@@ -31,13 +31,14 @@ http-body-util = "0.1.5"
 hyper-util = { version = "0.1.20", features = ["tokio"] }
 hyper = { version = "1.11.1", features = ["server", "http1"] }
 demodex-client = { version = "0.1.0", path = "crates/client" }
-tokio-util = { version = "0.7.19", features = ["rt"] }
+tokio-util = { version = "0.7.19", features = ["rt", "codec"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 p256 = { version = "0.13", features = ["ecdsa"] }
 ece = "2.4"
 toml = "1.1.8"
 demodex-stt = { version = "0.1.0", path = "crates/stt" }
 flacenc = { version = "0.5.1", default-features = false }
+pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "1.1.5", features = ["process", "pty", "termios"] }

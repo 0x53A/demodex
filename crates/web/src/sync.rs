@@ -87,6 +87,11 @@ impl Reads {
     pub fn invalidate(&mut self, resource: Resource) {
         self.slots[resource as usize].dirty = true;
     }
+    /// A mutation returned fresher data than any read already in flight.
+    pub fn supersede(&mut self, resource: Resource) {
+        self.slots[resource as usize].flight = None;
+        self.invalidate(resource);
+    }
     pub fn notice(&mut self, notice: Notice, selected: &str) {
         match notice {
             Notice::Changed => {

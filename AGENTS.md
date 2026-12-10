@@ -261,7 +261,33 @@ networking shared. Native host mode carries the service user's full authority.
 processes coordinate refresh. Dedicated login uses chatgptDeviceCode. External
 app-server/executor isolation belongs to the operator.
 
-## Terminal sessions (Antigravity CLI)
+## Terminal and ACP sessions (Antigravity CLI)
+
+Sessions with `acp` set run the unmodified `agy acp` binary inside one VM over
+SSH stdio (`src/acp/`), without Codex app-server, Codex tools, or prompt/tool
+injection. Demodex acts strictly as a thin, human-driven ACP client: `initialize`
+advertises `fs: false` and `terminal: false` so `agy` runs its native VM tools,
+`session/new` / `session/resume` / `session/load` attach only explicitly selected
+per-session MCP servers, live `session/update` projects into Demodex's transcript
+without duplicating replayed chunks,
+and `session/request_permission` persists in `pending` for explicit `Answer`
+resolution (never auto-approved). Dispatch rejects Codex-only operations (goals,
+queues, sandboxes, prompt layers, plugins, targets, takeover) for ACP sessions.
+Sending during an active ACP turn steers it: agy accepts a second `session/prompt`,
+ends the earlier request with `end_turn` and continues after its current step.
+The turn tracks outstanding prompt requests; only the last reply finishes it, and
+streamed items are completed at the steer so later output follows the message.
+The composer blocks submission while permission is pending, preserving the draft.
+ACP New Session edits the selected VM's shared folder configuration through
+`UpdateEnvironment` before launch. The form shows current mounts separately
+and blocks launch into a working directory affected by an unapplied share change.
+If an explicit Interrupt gets no prompt completion within 15 seconds, disconnect
+only that ACP generation, report uncertainty, and require a manual reconnect.
+
+Antigravity quota uses `agy usage --json` (CLI v1.5.22+) over the VM's existing
+SSH connection. Only the CLI talks to Google. The header shows whenever a VM
+has the CLI configured. The daemon refreshes on session activity. An explicit,
+receipted refresh can start the selected VM and checks quota once it is ready.
 
 Sessions with `terminal` set are a tmux session `demodex-<id>` in one VM running
 `agy` through a login shell; they have no Codex thread and dispatch rejects all
@@ -277,6 +303,24 @@ and start time, skipped when ambiguous). Summary copies use private files, bound
 streaming and a read deadline. Restart runs `agy --conversation <id>`
 or a fresh `agy`; archive kills the tmux session, keeping files. The browser
 renders with the vt100 crate; links are listed only for explicit Copy/Open.
+
+## Shared Matrix rooms
+
+Optional Matrix rooms use one local Tuwunel homeserver and an appservice with
+no callback. Prefer a private Unix socket, which can be forwarded over SSH.
+Keep appservice credentials and the single human account token daemon-side.
+Managed room names map to stable Matrix IDs in SQLite; Matrix stores the
+messages. The human account joins before room publication. All sessions share
+room access and lazily join with identities derived from their session UUIDs.
+New Codex-family threads receive native tools. ACP gets a plain CLI on a
+private, connection-owned Unix socket via SSH forwarding; it never receives
+prompt or tool injection. History and explicit bounded waits share Matrix
+pagination cursors. Chat never starts, steers or resumes a turn.
+Both send paths keep the original Matrix message body and add bounded CommonMark
+HTML for rich clients. Escape raw HTML, omit image markup and restrict link schemes.
+Budget 60 KiB for serialized message content, preserving the plain body if rich
+HTML would exceed it. Waits allow up to one hour with independently bounded
+homeserver requests. The ACP CLI relies on the server deadline for waits.
 
 ## Browser, history and content
 
@@ -333,7 +377,8 @@ Refresh explicitly rechecks one destination without reading content. Parse posit
 Uploads use authenticated receipts: UploadImage validates PNG/JPEG/GIF/WebP
 signatures and 32 MiB; UploadFile preserves original bytes/safe names up to 32 MiB.
 Receipts retain digest/path, not bytes. Image reads verify upload digest and original
-executor selection. Insert into the original draft preserving intervening edits
+executor selection. Discard queued attachments on connection or session changes.
+Insert into the original draft preserving intervening edits
 and UTF-16 selection offsets; never auto-send. Share intake stages locally in
 bounded IndexedDB for up to 24 hours, separately from static caches; cancellation
 retains the incoming share. Upload retention cleanup is not implemented.

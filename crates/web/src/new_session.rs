@@ -43,9 +43,24 @@ impl App {
         if !self.show_new_session {
             return Html::default();
         }
-        if self.saved.field("new_kind") == "terminal" {
-            return self.new_terminal_session_view(ctx);
-        }
+        let kind = self.saved.field("new_kind");
+        html! {<>
+            <crate::modal::Modal title="New Session" stable_size=true onclose={ctx.link().callback(|_|Msg::NewSession(false))}>
+                {self.session_kind_switch(ctx)}
+                {self.modal_error(ctx)}
+                {match kind.as_str() {
+                    "acp" => self.new_acp_session_form(ctx),
+                    "terminal" => self.new_terminal_session_form(ctx),
+                    _ => self.new_codex_session_form(ctx),
+                }}
+            </crate::modal::Modal>
+            {if self.show_saved_search && !matches!(kind.as_str(), "acp" | "terminal") {
+                self.saved_session_search_view(ctx)
+            } else { Html::default() }}
+        </>}
+    }
+
+    fn new_codex_session_form(&self, ctx: &Context<Self>) -> Html {
         let resume = self.saved.field("resume_session") == "true";
         let ssh = self.staged_ssh.is_some();
         let chosen = self.new_session_targets();
@@ -120,9 +135,7 @@ impl App {
                 cwd:nonempty(self.saved.field("cwd")),sandbox
             }})
         } else { payload.map(|input|Operation::CreateSession{input}) };
-        html! {<><crate::modal::Modal title="New Session" compact=true onclose={ctx.link().callback(|_|Msg::NewSession(false))}>
-            {self.session_kind_switch(ctx)}
-            {self.modal_error(ctx)}
+        html! {<>
             {if self.runtime["running"]!=true || self.runtime["account"].is_null(){html!{<p class="muted">{"Start the Codex runtime and sign in from Server Settings before creating a session."}</p>}}else{Html::default()}}
             <crate::ui::Form class="setup new-session-form" onsubmit={ctx.link().callback(move |event:SubmitEvent|{event.prevent_default();operation.clone().map_or_else(Msg::InvalidForm,Msg::Run)})} actions={html!{<button class="primary" type="submit" disabled={self.busy||!self.connected||self.runtime["running"]!=true||self.runtime["account"].is_null()||if resume{text(&self.runtime,"mode")!="host"}else{(!selected_model.is_empty()&&(selected_record.is_none()||selected_effort.is_empty()))||!ready||(unrestricted&&sandbox!="danger-full-access")}}>{if resume{"Resume session"}else{"Create session"}}</button>}}>
                 <fieldset disabled={self.busy||!self.connected}>
@@ -187,8 +200,11 @@ impl App {
 
                 </fieldset>
             </crate::ui::Form>
-        </crate::modal::Modal>
-        {if self.show_saved_search{html!{<crate::modal::Modal title="Search sessions" stable_size=true onclose={ctx.link().callback(|_|Msg::SavedSearch(false))}>
+        </>}
+    }
+
+    fn saved_session_search_view(&self, ctx: &Context<Self>) -> Html {
+        html! {<crate::modal::Modal title="Search sessions" stable_size=true onclose={ctx.link().callback(|_|Msg::SavedSearch(false))}>
             {self.modal_error(ctx)}
             <crate::ui::Group label="Search filters"><form class="saved-search" onsubmit={ctx.link().callback(|e:SubmitEvent|{e.prevent_default();Msg::LoadSaved(false)})}>
                 <label for="saved-session-search">{"Search saved sessions"}</label><div class="search-input"><input id="saved-session-search" type="search" value={self.saved.field("search")} placeholder="Title or session ID…" oninput={ctx.link().callback(|e|Msg::Field("search".into(),input(e)))}/><button type="submit" disabled={!self.connected||self.busy}>{"🔍 Search"}</button></div>
@@ -200,8 +216,7 @@ impl App {
             {if self.saved_search_loading{html!{<p role="status">{"Searching saved sessions…"}</p>}}else{Html::default()}}
             {if self.cursor.is_some(){html!{<button disabled={self.saved_search_loading||!self.connected} onclick={ctx.link().callback(|_|Msg::LoadSaved(true))}>{"Load more"}</button>}}else{Html::default()}}
             </div>
-        </crate::modal::Modal>}}else{Html::default()}}
-        </>}
+        </crate::modal::Modal>}
     }
     fn new_target_directory(&self, ctx: &Context<Self>, chosen: &[Value], index: usize) -> Html {
         let target=&chosen[index];
@@ -248,15 +263,199 @@ impl App {
         }
     }
     fn session_kind_switch(&self, ctx: &Context<Self>) -> Html {
-        let terminal = self.saved.field("new_kind") == "terminal";
+        let kind = self.saved.field("new_kind");
+        let codex = kind != "terminal" && kind != "acp";
+        let acp = kind == "acp";
+        let terminal = kind == "terminal";
         html! {<div class="session-view-switch session-kind" role="group" aria-label="Session kind">
-            <button type="button" aria-pressed={(!terminal).to_string()} onclick={ctx.link().callback(|_|Msg::Field("new_kind".into(),String::new()))}>{"Codex / Claude"}</button>
+            <button type="button" aria-pressed={codex.to_string()} onclick={ctx.link().callback(|_|Msg::Field("new_kind".into(),String::new()))}>{"Codex / Claude"}</button>
+            <button type="button" aria-pressed={acp.to_string()} onclick={ctx.link().callback(|_|Msg::Field("new_kind".into(),"acp".into()))}>{"Antigravity (ACP)"}</button>
             <button type="button" aria-pressed={terminal.to_string()} onclick={ctx.link().callback(|_|Msg::Field("new_kind".into(),"terminal".into()))}>{"Antigravity CLI"}</button>
         </div>}
     }
 
+    /// An Antigravity ACP session (`agy acp`) in a running VM with optional per-session MCP servers.
+    fn new_acp_session_form(&self, ctx: &Context<Self>) -> Html {
+        let vms: Vec<&Value> = self.environments.iter().collect();
+        let chosen = {
+            let field = self.saved.field("new_acp_vm");
+            if vms.iter().any(|vm| text(vm, "id") == field) {
+                field
+            } else {
+                vms.iter()
+                    .find(|vm| text(vm, "status") == "running")
+                    .or(vms.first())
+                    .map(|vm| text(vm, "id").to_owned())
+                    .unwrap_or_default()
+            }
+        };
+        let vm = vms.iter().find(|vm| text(vm, "id") == chosen);
+        let config: Option<demodex_protocol::EnvironmentConfig> =
+            vm.and_then(|vm| serde_json::from_value(vm["config"].clone()).ok());
+        let has_agy = config.as_ref().is_some_and(|config| config.packages.iter().any(|p| p == "antigravity-cli"));
+        let running = vm.is_some_and(|vm| text(vm, "status") == "running");
+        let mounted: Option<Vec<demodex_protocol::FolderShare>> =
+            vm.and_then(|vm| serde_json::from_value(vm["running_shares"].clone()).ok());
+        let saved_shares = config.as_ref().map_or(&[][..], |config| config.shares.as_slice());
+        let share_draft = self.acp_share_draft.as_ref().filter(|(id, _)| id == &chosen);
+        let share_text = share_draft.map(|(_, draft)| draft.clone())
+            .unwrap_or_else(|| crate::vm_config::shares_text(saved_shares));
+        let parsed_shares = if share_draft.is_some() {
+            crate::vm_config::parse_shares(&share_text)
+        } else {
+            Ok(saved_shares.to_vec())
+        };
+        let shares_dirty = parsed_shares.as_deref() != Ok(saved_shares);
+        let can_retry_mount = mounted.as_ref().is_some_and(|mounted| saved_shares.iter()
+            .any(|share| !mounted.iter().any(|live| live.guest == share.guest)));
+        let pending_shares: Vec<_> = mounted.iter().flat_map(|mounted| {
+            saved_shares.iter().filter(|share| !mounted.contains(share))
+                .chain(mounted.iter().filter(|share| !saved_shares.contains(share)))
+        }).collect();
+        let cwd = {
+            let field = self.saved.field("new_acp_cwd");
+            if field.is_empty() {
+                saved_shares.first().map(|share| share.guest.clone())
+                    .unwrap_or_else(|| "/home/worker".into())
+            } else {
+                field
+            }
+        };
+        let cwd_pending = pending_shares.iter()
+            .any(|share| std::path::Path::new(cwd.trim()).starts_with(&share.guest));
+        let has_pending_shares = !pending_shares.is_empty();
+        let disabled = self.busy || !self.connected;
+        let can_start = !disabled && running && has_agy && !shares_dirty && !cwd_pending;
+        let save_shares = config.and_then(|mut config| {
+            config.shares = parsed_shares.clone().ok()?;
+            Some(Operation::UpdateEnvironment { id: chosen.clone(), config, refresh_pin: false })
+        });
+        let share_editor = if vm.is_some() {
+            let id = chosen.clone();
+            let oninput = ctx.link().callback(move |e| Msg::AcpShareDraft(Some((id.clone(), input(e)))));
+            let can_save = !disabled && save_shares.is_some() && (shares_dirty || can_retry_mount);
+            html! {<div class="vm-config">
+                {crate::vm_config::share_input(share_text, disabled, oninput, parsed_shares.as_ref().err().map(String::as_str))}
+                <p class="muted">{"Shares apply to the entire VM. New shares can mount while it runs. Changes to existing mount points and removals take effect at the next VM start."}</p>
+                <div class="environment-actions">
+                    <button type="button" disabled={!can_save}
+                        onclick={ctx.link().batch_callback(move |_| save_shares.clone().map(Msg::Run))}>
+                        {if shares_dirty || !can_retry_mount { "Save folder shares" } else { "Retry mounting shares" }}
+                    </button>
+                    <button type="button" disabled={disabled || share_draft.is_none()}
+                        onclick={ctx.link().callback(|_| Msg::AcpShareDraft(None))}>{"Reset folder shares"}</button>
+                </div>
+                {match &mounted {
+                    Some(mounted) if mounted.is_empty() => html! {<p class="muted">{"No folder shares mounted."}</p>},
+                    Some(mounted) => html! {<div class="muted vm-mounted-shares">{"Mounted now"}<ul>
+                        {for mounted.iter().map(|share| html! {<li><code>{crate::vm_config::shares_text(std::slice::from_ref(share))}</code></li>})}
+                    </ul></div>},
+                    None => Html::default(),
+                }}
+                {if has_pending_shares { html! {<p class="error">{"Saved shares differ from the current mounts."}</p>} } else { Html::default() }}
+                {if shares_dirty { html! {<p class="muted">{"Save or reset the folder share edits before starting."}</p>} } else { Html::default() }}
+            </div>}
+        } else { Html::default() };
+        let mode = self.saved.field("new_acp_mode");
+        let skip_permissions = self.saved.field("new_acp_skip_permissions") == "true";
+        let mcp_servers: Vec<demodex_protocol::AcpMcpServer> = serde_json::from_str(&self.saved.field("new_acp_mcp"))
+            .unwrap_or_default();
+        let draft_name = self.saved.field("new_acp_mcp_name");
+        let draft_transport = {
+            let value = self.saved.field("new_acp_mcp_transport");
+            if value == "http" { "http".to_owned() } else { "stdio".to_owned() }
+        };
+        let draft_target = self.saved.field("new_acp_mcp_target");
+        let draft_args = self.saved.field("new_acp_mcp_args");
+        let can_add_mcp = !draft_name.trim().is_empty() && !draft_target.trim().is_empty();
+        let add_mcp = {
+            let mut next = mcp_servers.clone();
+            next.push(demodex_protocol::AcpMcpServer {
+                name: draft_name.trim().to_owned(),
+                transport: draft_transport.clone(),
+                target: draft_target.trim().to_owned(),
+                args: if draft_transport == "http" {
+                    vec![]
+                } else {
+                    draft_args.split_whitespace().map(str::to_owned).collect()
+                },
+            });
+            let encoded = serde_json::to_string(&next).unwrap_or_default();
+            ctx.link().batch_callback(move |_| {
+                vec![
+                    Msg::Field("new_acp_mcp".into(), encoded.clone()),
+                    Msg::Field("new_acp_mcp_name".into(), String::new()),
+                    Msg::Field("new_acp_mcp_target".into(), String::new()),
+                    Msg::Field("new_acp_mcp_args".into(), String::new()),
+                ]
+            })
+        };
+        let name = self.saved.field("new_session_name");
+        let operation = Operation::CreateAcpSession {
+            input: demodex_protocol::NewAcpSession {
+                name: if name.trim().is_empty() { "Antigravity".into() } else { name },
+                environment_id: chosen.clone(),
+                cwd: cwd.clone(),
+                mode: nonempty(mode.clone()),
+                skip_permissions,
+                mcp_servers: mcp_servers.clone(),
+            },
+        };
+        html! {<crate::ui::Form key="acp" class="setup new-session-form" onsubmit={ctx.link().batch_callback(move |_: SubmitEvent| can_start.then(|| Msg::Run(operation.clone())))}
+                actions={html!{<button class="primary" type="submit" disabled={!can_start}>{"Start Antigravity (ACP)"}</button>}}>
+                <fieldset disabled={self.busy||!self.connected}>
+                <crate::ui::Group title="Session">
+                    {self.field(ctx,"new_session_name","Session name (optional)","Antigravity")}
+                    <label>{"Initial mode"}<select value={mode.clone()} onchange={ctx.link().callback(|e:Event|Msg::Field("new_acp_mode".into(),e.target_unchecked_into::<HtmlSelectElement>().value()))}>
+                        <option value="" selected={mode.is_empty()}>{"Agent default"}</option>
+                        <option value="default" selected={mode=="default"}>{"default"}</option>
+                        <option value="accept-edits" selected={mode=="accept-edits"}>{"accept-edits"}</option>
+                        <option value="plan" selected={mode=="plan"}>{"plan"}</option>
+                    </select></label>
+                    <label class="checkbox"><input type="checkbox" checked={skip_permissions} onchange={ctx.link().callback(|e:Event|Msg::Field("new_acp_skip_permissions".into(),e.target_unchecked_into::<HtmlInputElement>().checked().to_string()))}/>{"Auto-approve actions in VM (--dangerously-skip-permissions)"}</label>
+                </crate::ui::Group>
+                <crate::ui::Group title="Virtual machine">
+                    {if vms.is_empty() { html!{<p class="muted">{"Create a VM with the Antigravity CLI preset and Internet access in Server settings first."}</p>} } else { html!{
+                        <label>{"VM"}<select onchange={ctx.link().callback(|e:Event|Msg::Field("new_acp_vm".into(),e.target_unchecked_into::<HtmlSelectElement>().value()))}>
+                            {for vms.iter().map(|vm| html!{<option value={text(vm,"id").to_owned()} selected={text(vm,"id")==chosen}>{format!("{} · {}",text(vm,"name"),text(vm,"status"))}</option>})}
+                        </select></label>
+                    }}}
+                    {if vm.is_some() && !has_agy { html!{<p class="error">{"This VM's packages do not include antigravity-cli. Add the Antigravity CLI preset in its configuration and restart it."}</p>} } else { Html::default() }}
+                    {if vm.is_some() && !running { html!{<p class="muted">{"The VM must be running."}<button type="button" disabled={disabled || shares_dirty}
+                        onclick={ctx.link().callback(move |_| Msg::Run(Operation::StartEnvironment { id: chosen.clone() }))}>{"Start VM"}</button></p>} } else { Html::default() }}
+                    {share_editor}
+                    <label>{"Working directory in the VM"}<input type="text" value={cwd} spellcheck="false" autocapitalize="off" oninput={ctx.link().callback(|e|Msg::Field("new_acp_cwd".into(),input(e)))}/></label>
+                    {if cwd_pending { html! {<p class="error">{"Apply the saved mount changes or choose another working directory."}</p>} } else { Html::default() }}
+                </crate::ui::Group>
+                <crate::ui::Group title="Additional MCP servers (optional)">
+                    {if !mcp_servers.is_empty() { html!{<ul class="acp-mcp-list">
+                        {for mcp_servers.iter().enumerate().map(|(idx, srv)| {
+                            let mut removed = mcp_servers.clone();
+                            removed.remove(idx);
+                            let encoded = serde_json::to_string(&removed).unwrap_or_default();
+                            html!{<li><strong>{&srv.name}</strong>{" · "}<code>{format!("{}: {}{}", srv.transport, srv.target, if srv.args.is_empty() { String::new() } else { format!(" {}", srv.args.join(" ")) })}</code>
+                                <crate::ui::IconButton label={format!("Remove MCP server {}", srv.name)} title="Remove MCP server" onclick={ctx.link().callback(move |_|Msg::Field("new_acp_mcp".into(), encoded.clone()))}>{"×"}</crate::ui::IconButton>
+                            </li>}
+                        })}
+                    </ul>} } else { Html::default() }}
+                    <div class="acp-mcp-add">
+                        <label>{"Name"}<input type="text" value={draft_name} placeholder="matrix" spellcheck="false" autocapitalize="off" oninput={ctx.link().callback(|e|Msg::Field("new_acp_mcp_name".into(),input(e)))}/></label>
+                        <label>{"Transport"}<select value={draft_transport.clone()} onchange={ctx.link().callback(|e:Event|Msg::Field("new_acp_mcp_transport".into(),e.target_unchecked_into::<HtmlSelectElement>().value()))}>
+                            <option value="stdio" selected={draft_transport=="stdio"}>{"stdio (VM command)"}</option>
+                            <option value="http" selected={draft_transport=="http"}>{"http (URL)"}</option>
+                        </select></label>
+                        <label>{if draft_transport=="http" {"URL"} else {"Command"}}<input type="text" value={draft_target} placeholder={if draft_transport=="http" {"http://10.0.2.100:8080/mcp"} else {"/usr/bin/matrix-mcp"}} spellcheck="false" autocapitalize="off" oninput={ctx.link().callback(|e|Msg::Field("new_acp_mcp_target".into(),input(e)))}/></label>
+                        {if draft_transport=="stdio" { html!{<label>{"Args (space-separated)"}<input type="text" value={draft_args} placeholder="--room spec" spellcheck="false" autocapitalize="off" oninput={ctx.link().callback(|e|Msg::Field("new_acp_mcp_args".into(),input(e)))}/></label>} } else { Html::default() }}
+                        <crate::ui::AddButton disabled={!can_add_mcp} onclick={add_mcp}>{"+ Add MCP server"}</crate::ui::AddButton>
+                    </div>
+                </crate::ui::Group>
+                <p class="muted">{"Runs the unmodified agy acp server in the VM with Antigravity's native tools and OAuth. Use an Antigravity CLI terminal session if you need to run agy --login first."}</p>
+                </fieldset>
+        </crate::ui::Form>}
+    }
+
     /// An Antigravity CLI in a tmux session of a running VM. The VM is its only executor.
-    fn new_terminal_session_view(&self, ctx: &Context<Self>) -> Html {
+    fn new_terminal_session_form(&self, ctx: &Context<Self>) -> Html {
         let vms: Vec<&Value> = self.environments.iter().collect();
         let chosen = {
             let field = self.saved.field("new_terminal_vm");
@@ -275,10 +474,7 @@ impl App {
             environment_id: chosen.clone(),
             cwd: cwd.clone(),
         }};
-        html! {<crate::modal::Modal title="New Session" compact=true onclose={ctx.link().callback(|_|Msg::NewSession(false))}>
-            {self.session_kind_switch(ctx)}
-            {self.modal_error(ctx)}
-            <crate::ui::Form class="setup new-session-form" onsubmit={ctx.link().callback(move |e:SubmitEvent|{e.prevent_default();Msg::Run(operation.clone())})}
+        html! {<crate::ui::Form key="terminal" class="setup new-session-form" onsubmit={ctx.link().callback(move |e:SubmitEvent|{e.prevent_default();Msg::Run(operation.clone())})}
                 actions={html!{<button class="primary" type="submit" disabled={self.busy||!self.connected||!running||!has_agy}>{"Start Antigravity CLI"}</button>}}>
                 <fieldset disabled={self.busy||!self.connected}>
                 <crate::ui::Group title="Session">{self.field(ctx,"new_session_name","Session name (optional)","Antigravity")}</crate::ui::Group>
@@ -294,8 +490,7 @@ impl App {
                 </crate::ui::Group>
                 <p class="muted">{"Demodex shows the CLI's own terminal. It never types into it for you; everything sent is what you type or tap."}</p>
                 </fieldset>
-            </crate::ui::Form>
-        </crate::modal::Modal>}
+        </crate::ui::Form>}
     }
 
     fn vm_config_draft(&self) -> demodex_protocol::EnvironmentConfig {

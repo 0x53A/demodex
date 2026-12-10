@@ -24,8 +24,10 @@ pub struct Live {
 }
 
 pub struct Manager {
+    pub(crate) acp: crate::acp::AcpManager,
     pub(crate) claude: std::sync::OnceLock<Arc<crate::claude::Claude>>,
     pub(crate) speech: Arc<crate::speech::Speech>,
+    pub(crate) matrix: std::sync::OnceLock<crate::matrix::Matrix>,
     pub store: Store,
     pub(crate) project_git: crate::project_git::Cache,
     pub(crate) file_slots: tokio::sync::Semaphore,
@@ -44,8 +46,10 @@ pub struct Manager {
 impl Manager {
     pub fn new(store: Store) -> Arc<Self> {
         Arc::new(Self {
+            acp: Default::default(),
             claude: Default::default(),
             speech: Default::default(),
+            matrix: Default::default(),
             store,
             project_git: Default::default(),
             file_slots: tokio::sync::Semaphore::new(8),
@@ -240,6 +244,11 @@ impl Manager {
             } else {
                 params["environments"] = environments;
                 params["dynamicTools"] = crate::session_context::tools();
+                if self.matrix.get().is_some()
+                    && let Some(tools) = params["dynamicTools"][0]["tools"].as_array_mut()
+                {
+                    tools.extend(crate::matrix::tools());
+                }
                 let result=rpc.call("thread/start",params).await?;
                 self.observe_plugins(id, &result)?;
                 instruction_sources=result["instructionSources"].clone();
@@ -415,6 +424,58 @@ impl Manager {
                 // speak() returns an already-formed tool response; only errors need wrapping.
                 let result = result.unwrap_or_else(|error| crate::session_context::response(Err(error)));
                 let _ = owned.rpc.send(json!({"id":request_id,"result":result})).await;
+                manager.session_changed(&id, true);
+            });
+            return Ok(());
+        }
+        if method == "item/tool/call" && message.get("id").is_some()
+            && message["params"]["namespace"] == "demodex"
+            && message["params"]["tool"].as_str().is_some_and(crate::matrix::is_tool)
+        {
+            let Some(owned) = sessions.get(id).cloned() else { return Ok(()); };
+            drop(sessions);
+            drop(turn);
+            let manager = self.clone();
+            let id = id.to_owned();
+            let (request_id, params) = (message["id"].clone(), message["params"].clone());
+            let mut notices = manager.notices.subscribe();
+            tokio::spawn(async move {
+                let result = async {
+                    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+                    use sha2::{Digest, Sha256};
+                    anyhow::ensure!(params["threadId"] == owned.thread, "Matrix tool belongs to a different thread");
+                    let name = params["tool"].as_str().context("missing Matrix tool name")?;
+                    let call = params["callId"].as_str().filter(|value| !value.is_empty()).context("missing Matrix tool call ID")?;
+                    let tx = URL_SAFE_NO_PAD.encode(Sha256::digest(serde_json::to_vec(&(&id, &owned.thread, call))?));
+                    let matrix = manager.matrix.get().context("Matrix is disabled")?;
+                    let call = matrix.call(&manager.store, &id, name, params["arguments"].clone(), &tx);
+                    if name == "matrix_wait" {
+                        let turn_ended = async {
+                            let Some(turn_id) = params["turnId"].as_str() else {
+                                return std::future::pending::<()>().await;
+                            };
+                            while owned.turn.lock().await.as_deref() == Some(turn_id) {
+                                loop {
+                                    match notices.recv().await {
+                                        Ok(demodex_protocol::Notice::Session { id: changed, state: true })
+                                            if changed == id => break,
+                                        Err(broadcast::error::RecvError::Lagged(_)) => break,
+                                        Err(broadcast::error::RecvError::Closed) => return,
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        };
+                        tokio::select! {
+                            result = call => result,
+                            _ = turn_ended => bail!("Matrix wait cancelled when the turn ended"),
+                            _ = owned.rpc.closed() => bail!("Matrix wait cancelled when the app-server disconnected"),
+                        }
+                    } else {
+                        call.await
+                    }
+                }.await;
+                let _ = owned.rpc.send(json!({"id":request_id,"result":crate::session_context::response(result)})).await;
                 manager.session_changed(&id, true);
             });
             return Ok(());

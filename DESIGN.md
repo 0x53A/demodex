@@ -405,7 +405,8 @@ Goals appear beside background activity in the overview and composer controls.
 buttons inside those overlays remain solid. `ui::SectionTitle` supplies the
 orange section accent; `ui::FieldAction` aligns directory inputs and Browse.
 Use these components instead of local dashed borders or ad-hoc form rows.
-Creation overlays are content-sized and close on success. Closing any dialog
+Executor and connection setup overlays are content-sized. Creation overlays
+close on success. Closing any dialog
 (including navigation) discards its unsubmitted edits; reopening uses defaults
 or saved settings. Nested pickers preserve the still-open parent's draft, and
 accepted staged SSH belongs to the New Session draft until submitted. Form drafts
@@ -562,6 +563,8 @@ viewport with 32px margins on desktop and 8px on mobile, then scroll internally.
 Dynamic directory browsers opt into stable sizing, with a scrolling results area
 between fixed navigation and selection controls. Keep these rules shared rather
 than adding dialog-specific height caps.
+New Session keeps one stable-sized modal open across session kinds. Its heading
+and selector stay in place while the form switches and scrolls inside it.
 New Session groups have a little extra space above their headings. Resume search
 sits beside its checkbox. The host directory sits directly below its checkbox;
 unchecking removes it. Other executor removal uses a labelled ×, and creation

@@ -36,6 +36,11 @@ in {
       default = null;
       description = "JSON file configuring the TTS speech endpoint (Unix socket, optionally remote via an ssh object, model, voice, max_characters).";
     };
+    matrixConfig = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = "Path to JSON configuring the local Matrix homeserver and token files.";
+    };
     codexHome = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
       default = null;
@@ -67,6 +72,7 @@ in {
         ] ++ lib.optionals (cfg.codexHome != null) [ "--codex-home" cfg.codexHome ]
           ++ lib.optionals (cfg.sttConfig != null) [ "--stt-config" (toString cfg.sttConfig) ]
           ++ lib.optionals (cfg.ttsConfig != null) [ "--tts-config" (toString cfg.ttsConfig) ]
+          ++ lib.optionals (cfg.matrixConfig != null) [ "--matrix-config" cfg.matrixConfig ]
           ++ lib.optionals cfg.apiOnly [ "--api-only" ]
           ++ lib.concatMap (user: [ "--tailscale-user" user ]) cfg.tailscaleUsers
           ++ lib.concatMap (origin: [ "--allowed-origin" origin ]) cfg.allowedOrigins);

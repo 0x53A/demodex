@@ -1,3 +1,4 @@
+mod acp;
 mod claude;
 mod bug_reports;
 mod background;
@@ -14,6 +15,7 @@ mod message_files;
 pub mod daemon;
 mod http;
 mod manager;
+pub mod matrix;
 mod orchestrator;
 mod rpc;
 mod service;
@@ -75,7 +77,18 @@ pub struct Runtime {
 }
 impl Runtime {
     pub async fn start(config: Config) -> anyhow::Result<Self> {
+        Self::start_with_matrix(config, None).await
+    }
+
+    /// Start a runtime with optional shared Matrix rooms on a local homeserver.
+    pub async fn start_with_matrix(
+        config: Config,
+        matrix: Option<matrix::Config>,
+    ) -> anyhow::Result<Self> {
         let service = Service::open(config)?;
+        if let Some(matrix) = matrix {
+            let _ = service.manager.matrix.set(matrix::Matrix::new(matrix)?);
+        }
         if let Err(error) = service.start().await {
             service.shutdown().await;
             return Err(error);
@@ -240,7 +253,8 @@ impl Service {
     /// Hosts should call this periodically while the service is running.
     async fn monitor(&self) -> anyhow::Result<()> {
         self.orchestrator.monitor().await?;
-        terminal::poll(self).await
+        terminal::poll(self).await?;
+        self.manager.acp.poll_usage(self).await
     }
     async fn shutdown(&self) {
         self.voice.shutdown().await;
@@ -252,6 +266,7 @@ impl Service {
         }
         self.manager.file_jobs.wait().await;
         self.orchestrator.shutdown().await;
+        self.manager.acp.shutdown().await;
         if let Some(claude) = self.manager.claude.get() { claude.shutdown().await; }
     }
     pub fn subscribe(&self) -> tokio::sync::broadcast::Receiver<()> {

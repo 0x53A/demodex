@@ -44,6 +44,10 @@ pub fn locations(session: &Value) -> Vec<(String, String, bool)> {
     if terminal.is_object() {
         return vec![(format!("vm-{}", text(terminal, "environment_id")), text(terminal, "cwd").into(), true)];
     }
+    let acp = &session["acp"];
+    if acp.is_object() {
+        return vec![(format!("vm-{}", text(acp, "environment_id")), text(acp, "cwd").into(), true)];
+    }
     let context = &session["presentation"]["context"];
     let environment = text(context, "environment_id");
     let targets = array(&session["targets"]);
@@ -164,6 +168,8 @@ fn session_view(
     let run = run.clone();
     let select = select.clone();
     let terminal = &session["terminal"];
+    let acp = &session["acp"];
+    let non_codex = terminal.is_object() || acp.is_object();
     let terminal_state = terminal.is_object().then(|| match (text(terminal, "state"), text(terminal, "activity")) {
         ("running", "working") => "agy working",
         ("running", "idle") => "agy idle",
@@ -176,6 +182,8 @@ fn session_view(
     let status = terminal_state.unwrap_or(text(session, "status"));
     let executors = if terminal.is_object() {
         environment_label(&format!("vm-{}", text(terminal, "environment_id")), environments)
+    } else if acp.is_object() {
+        format!("ACP · {}", environment_label(&format!("vm-{}", text(acp, "environment_id")), environments))
     } else if array(&session["targets"]).is_empty() {
         "No executors".into()
     } else {
@@ -185,14 +193,14 @@ fn session_view(
     html! {<li class="tree-agent" key={id.clone()} data-session-id={id.clone()}><button class={classes!("session",chosen.then_some("chosen"))} aria-current={chosen.then_some("page")} onclick={Callback::from(move |_|select.emit(id.clone()))}>
         <strong class={classes!("session-title",status_style)}>{title(session)}</strong>
         <small class="agent-identity"><span class="agent-icon" aria-hidden="true">{text(&session["presentation"],"icon")}</span>{identity(session)}</small>
-        <small class="session-state"><span class={classes!("agent-status",status_style)}>{status}</span>{if terminal.is_object(){Html::default()}else{crate::usage::cache_indicator(session,false)}}
+        <small class="session-state"><span class={classes!("agent-status",status_style)}>{status}</span>{if non_codex{Html::default()}else{crate::usage::cache_indicator(session,false)}}
         {" · "}<span class="session-executors">{executors}</span></small>
-        {if terminal.is_object(){Html::default()}else{crate::usage::context(session,false)}}
+        {if non_codex{Html::default()}else{crate::usage::context(session,false)}}
         <span class="session-activity-slots"><span>
         {if session["goal"].is_object(){html!{<small class="goal-indicator" title={text(&session["goal"],"objective").to_owned()}>{format!("Goal · {}",text(&session["goal"],"status"))}</small>}}else{Html::default()}}
         </span><span>
         {match session["background_count"].as_u64(){
-            _ if terminal.is_object()=>Html::default(),
+            _ if non_codex=>Html::default(),
             Some(0)=>Html::default(),
             Some(n)=>html!{<small class="background-count">{format!("{n} background terminal{} running",if n==1{""}else{"s"})}</small>},
             None=>html!{<small class="muted background-unknown">{"Background terminals unknown"}</small>},

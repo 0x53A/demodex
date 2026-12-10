@@ -244,7 +244,10 @@ async fn detect_conversations(app: &App, environment: &str) -> Result<()> {
     }
     let path = directory.path().join("summaries.db");
     let (rows, statuses): (Vec<SummaryRow>, HashMap<String, (String, bool)>) = tokio::task::spawn_blocking(move || -> Result<_> {
-        let db = rusqlite::Connection::open(&path)?;
+        let db = rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        db.pragma_update(None, "trusted_schema", false)?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        db.progress_handler(1000, Some(move || std::time::Instant::now() >= deadline))?;
         let mut query = db.prepare(
             "SELECT conversation_id, workspace_uris, CAST(last_modified_time AS TEXT), CAST(last_user_input_time AS TEXT), CAST(status AS TEXT), CAST(not_fully_idle AS INTEGER) FROM conversation_summaries WHERE parent_conversation_id='' ORDER BY last_modified_time DESC LIMIT 200",
         )?;

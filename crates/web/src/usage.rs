@@ -222,10 +222,159 @@ pub fn claude(usage: &Value, connected: bool) -> Html {
     </details>}
 }
 
+/// Short header label for an Antigravity quota group: "Gemini Models" → "Gemini",
+/// "Claude and GPT models" → "Claude/GPT". Unknown names are kept verbatim.
+fn group_label(name: &str) -> String {
+    let trimmed = name.trim();
+    let base = trimmed.strip_suffix(" models").or_else(|| trimmed.strip_suffix(" Models")).unwrap_or(trimmed);
+    let label = base.replace(" and ", "/");
+    if label.is_empty() { "Other".into() } else { label }
+}
+
+fn antigravity_row(window: &Value) -> Html {
+    let period = match window["duration_minutes"].as_i64() {
+        Some(300) => "5h".to_owned(),
+        Some(10080) => "weekly".to_owned(),
+        _ => {
+            let w = text(window, "window");
+            if !w.is_empty() { w.to_owned() } else { text(window, "name").to_owned() }
+        }
+    };
+    let left = claude_remaining(window);
+    let reset = claude_reset(window)["resets_at"].as_f64();
+    let label = format!("Antigravity {} {period}: {}", text(window, "name"), claude_label(window));
+    html!{<span class="quota-row" title={label.clone()}>
+        <span class="quota-period">{format!("{period}:")}</span>
+        {if let Some(left) = left {
+            html!{<meter min="0" max="100" value={left.to_string()} aria-label={label}/>}
+        } else {
+            html!{<span class="muted" aria-label={label}>{"—"}</span>}
+        }}
+        <span class="quota-countdown" title="Time until reported reset">{compact_countdown(reset, js_sys::Date::now()/1000.0)}</span>
+    </span>}
+}
+
+pub fn antigravity(
+    runtime: &Value,
+    environments: &[Value],
+    connected: bool,
+    busy: bool,
+    refresh: Callback<String>,
+) -> Html {
+    let usage = &runtime["antigravity_usage"];
+    let vms: Vec<_> = environments.iter().filter(|vm| {
+        array(&vm["config"]["packages"]).iter().any(|package| package == "antigravity-cli")
+    }).collect();
+    if vms.is_empty() {
+        return Html::default();
+    }
+    let windows = array(&usage["windows"]);
+    let refreshing = usage["refreshing"] == true;
+    // One bar set per reported quota group (e.g. Gemini, Claude/GPT), in CLI order.
+    let mut groups: Vec<(String, Vec<&Value>)> = Vec::new();
+    for window in &windows {
+        let name = text(window, "name").to_owned();
+        match groups.iter_mut().find(|(group, _)| *group == name) {
+            Some((_, rows)) => rows.push(window),
+            None => groups.push((name, vec![window])),
+        }
+    }
+    for (_, rows) in &mut groups {
+        rows.sort_by_key(|window| window["duration_minutes"].as_i64().unwrap_or(i64::MAX));
+    }
+    html! {<details class="weekly-usage antigravity-usage" aria-label="Antigravity usage">
+        <summary class="quota-summary">
+            {if connected && !groups.is_empty() {
+                html!{<span class="quota-groups">{for groups.iter().enumerate().map(|(index, (name, rows))| html!{
+                    <span class="quota-group">
+                        <span class="quota-group-heading">
+                            {if index == 0 { html!{<strong>{"Antigravity"}</strong>} } else { Html::default() }}
+                            <span class="quota-group-name" title={name.clone()}>{group_label(name)}</span>
+                        </span>
+                        <span class="quota-graphs">{for rows.iter().take(2).map(|window| antigravity_row(window))}</span>
+                    </span>
+                })}</span>}
+            } else {
+                html!{<>
+                    <strong>{"Antigravity:"}</strong>
+                    <span class="quota-graphs">{if !connected {
+                        html!{<span class="muted">{"disconnected"}</span>}
+                    } else {
+                        html!{<span class="muted" role="status">{
+                            if refreshing { "Refreshing…" }
+                            else if !usage["checked_at"].is_number() { "Awaiting refresh" }
+                            else if usage["summary"].is_string() { "See details" }
+                            else { "Usage unavailable" }
+                        }</span>}
+                    }}</span>
+                </>}
+            }}
+        </summary>
+        <div class="weekly-details">
+            {if connected {html!{<>
+                {for vms.iter().map(|vm| {
+                    let id = text(vm, "id").to_owned();
+                    let name = text(vm, "name");
+                    let running = text(vm, "status") == "running";
+                    let action = if running { "Refresh" } else { "Start VM and refresh" };
+                    let label = if vms.len() == 1 { action.to_owned() } else { format!("{action} · {name}") };
+                    let refresh = refresh.clone();
+                    html!{<button type="button" disabled={busy || refreshing} onclick={Callback::from(move |_| refresh.emit(id.clone()))}>{label}</button>}
+                })}
+                {if refreshing { html!{<p class="muted" role="status">{"Refreshing Antigravity quota…"}</p>} } else { Html::default() }}
+                {for groups.iter().map(|(name, rows)| html!{
+                    <section class="quota-group-details" aria-label={format!("Antigravity {name}")}>
+                        <h4>{if name.is_empty() { "Other".to_owned() } else { name.clone() }}</h4>
+                        {for rows.iter().map(|window| {
+                            let period = match window["duration_minutes"].as_i64() {
+                                Some(300) => "5h".to_owned(),
+                                Some(10080) => "Weekly".to_owned(),
+                                _ => text(window, "window").to_owned(),
+                            };
+                            let reset = claude_reset(window);
+                            let heading = if period.is_empty() {
+                                claude_label(window)
+                            } else {
+                                format!("{period} · {}", claude_label(window))
+                            };
+                            html!{<div class="weekly-window">
+                                <strong>{heading}</strong>
+                                {if let Some(left) = claude_remaining(window) {
+                                    html!{<meter min="0" max="100" value={left.to_string()} aria-label={format!("Remaining Antigravity {name} {period} capacity")}/>}
+                                } else { Html::default() }}
+                                <small>{reset_in(&reset)}</small><small>{format!("Reset: {}", timestamp(&reset["resets_at"]))}</small>
+                            </div>}
+                        })}
+                    </section>
+                })}
+                {if let Some(summary) = usage["summary"].as_str() {
+                    html!{<pre class="muted">{summary}</pre>}
+                } else { Html::default() }}
+                {if let Some(error) = usage["error"].as_str() {
+                    html!{<p class="muted" role="status">{error}</p>}
+                } else { Html::default() }}
+                {if usage["checked_at"].is_number() {
+                    let source = vms.iter().find(|vm| vm["id"] == usage["environment_id"]).map(|vm| text(vm, "name"));
+                    html!{<small>{format!("Last checked: {}{}", timestamp(&usage["checked_at"]),
+                        source.map(|name| format!(" · {name}")).unwrap_or_default())}</small>}
+                } else { Html::default() }}
+                <p class="muted">{"Refreshed via agy usage while active and when returning to idle"}</p>
+            </>}} else {html!{<p class="muted">{"Reconnect to see Antigravity usage"}</p>}}}
+        </div>
+    </details>}
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn antigravity_group_labels_are_short() {
+        assert_eq!(group_label("Gemini Models"), "Gemini");
+        assert_eq!(group_label("Claude and GPT models"), "Claude/GPT");
+        assert_eq!(group_label("Something Else"), "Something Else");
+        assert_eq!(group_label(""), "Other");
+    }
     #[test]
     fn compact_reset_countdown_has_no_spurious_zero_units() {
         assert_eq!(compact_countdown(Some(11100.0),0.0), "(3h5m)");
